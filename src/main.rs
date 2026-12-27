@@ -13,6 +13,7 @@ use settings::Settings;
 use sqlx::postgres::PgPoolOptions;
 use std::{env, sync::Arc};
 use tokio::sync::{broadcast, watch, Mutex};
+use clap_version_flag::colorful_version;
 
 const HELP: &str = "ariadeck - web dashboard for aria2c
 
@@ -33,7 +34,7 @@ async fn main() -> Result<()> {
     let arg = env::args().nth(1);
     match arg.as_deref() {
         Some("-h" | "--help") => { println!("{HELP}"); return Ok(()); }
-        Some("-V" | "--version") => { println!("ariadeck {}", env!("CARGO_PKG_VERSION")); return Ok(()); }
+        Some("-V" | "--version") => { let version = colorful_version!(); version.print_and_exit(); }
         Some("reset-password") | None => {}
         Some(other) => anyhow::bail!("unknown argument '{other}', try --help"),
     }
