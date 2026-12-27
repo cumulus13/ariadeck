@@ -1,0 +1,260 @@
+use crate::{auth::{self, User}, error::{ApiError, ApiResult}, notify, settings::{option_allowed, Settings}, state::App};
+use axum::{
+    extract::{DefaultBodyLimit, Path, Query, State},
+    http::{header, HeaderValue},
+    middleware,
+    response::{sse::{Event, KeepAlive, Sse}, IntoResponse, Response},
+    routing::{delete, get, post},
+    Extension, Json, Router,
+};
+use chrono::{DateTime, Utc};
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::convert::Infallible;
+use tokio_stream::wrappers::BroadcastStream;
+
+type Reply = ApiResult<Json<Value>>;
+fn ok() -> Reply { Ok(Json(json!({ "ok": true }))) }
+
+pub fn router(app: App) -> Router {
+    let private = Router::new()
+        .route("/events", get(events))
+        .route("/downloads", post(add))
+        .route("/downloads/{gid}", get(detail).delete(remove))
+        .route("/downloads/{gid}/{action}", post(action))
+        .route("/actions/{action}", post(bulk))
+        .route("/speed", get(speed))
+        .route("/history", get(history).delete(clear_history))
+        .route("/schedules", get(schedules).post(add_schedule))
+        .route("/schedules/{id}", delete(delete_schedule))
+        .route("/settings", get(get_settings).put(put_settings))
+        .route("/notifications", get(notifications))
+        .route("/notifications/test/{channel}", post(test_channel))
+        .route("/password", post(password))
+        .route_layer(middleware::from_fn_with_state(app.clone(), auth::require));
+
+    Router::new()
+        .nest("/api", private.route("/login", post(auth::login)).route("/logout", post(auth::logout)))
+        .route("/", get(|| asset("text/html; charset=utf-8", include_str!("../web/index.html"))))
+        .route("/app.js", get(|| asset("text/javascript; charset=utf-8", include_str!("../web/app.js"))))
+        .route("/style.css", get(|| asset("text/css; charset=utf-8", include_str!("../web/style.css"))))
+        .route("/healthz", get(health))
+        .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
+        .layer(middleware::map_response(security_headers))
+        .with_state(app)
+}
+
+async fn asset(kind: &'static str, body: &'static str) -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, "no-cache")], body)
+}
+
+async fn security_headers(mut r: Response) -> Response {
+    let h = r.headers_mut();
+    h.insert("content-security-policy", HeaderValue::from_static("default-src 'self'; frame-ancestors 'none'; base-uri 'none'"));
+    h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+    h.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    r
+}
+
+async fn health(State(app): State<App>) -> ApiResult<Json<Value>> {
+    sqlx::query("SELECT 1").execute(&app.db).await?;
+    Ok(Json(json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") })))
+}
+
+async fn events(State(app): State<App>) -> impl IntoResponse {
+    // A lagging client just misses old snapshots; the next one is complete.
+    let stream = BroadcastStream::new(app.events.subscribe()).filter_map(|m| async move {
+        m.ok().map(|v| Ok::<_, Infallible>(Event::default().data(v.to_string())))
+    });
+    Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+fn check_uris(uris: &[String]) -> ApiResult<Vec<String>> {
+    let uris: Vec<String> = uris.iter().map(|u| u.trim().to_string()).filter(|u| !u.is_empty()).collect();
+    if uris.is_empty() { return Err(ApiError::bad("enter at least one link")); }
+    for u in &uris {
+        let lower = u.to_ascii_lowercase();
+        if !["http://", "https://", "ftp://", "sftp://", "magnet:"].iter().any(|p| lower.starts_with(p)) {
+            return Err(ApiError::bad(format!("unsupported link: {u}")));
+        }
+    }
+    Ok(uris)
+}
+
+fn check_options(o: &Map<String, Value>) -> ApiResult<()> {
+    match o.keys().find(|k| !option_allowed(k)) {
+        Some(k) => Err(ApiError::bad(format!("option '{k}' is not allowed"))),
+        None => Ok(()),
+    }
+}
+
+#[derive(Deserialize)]
+struct Add {
+    #[serde(default)] uris: Vec<String>,
+    #[serde(default)] options: Map<String, Value>,
+    /// Base64 .torrent or .metalink file.
+    torrent: Option<String>,
+    metalink: Option<String>,
+}
+
+async fn add(State(app): State<App>, Json(a): Json<Add>) -> Reply {
+    check_options(&a.options)?;
+    let gids = if let Some(t) = a.torrent {
+        vec![app.rpc("addTorrent", vec![json!(t), json!([]), json!(a.options)]).await?]
+    } else if let Some(m) = a.metalink {
+        vec![app.rpc("addMetalink", vec![json!(m), json!(a.options)]).await?]
+    } else {
+        let mut gids = Vec::new();
+        for uri in check_uris(&a.uris)? {
+            gids.push(app.rpc("addUri", vec![json!([uri]), json!(a.options)]).await?);
+        }
+        gids
+    };
+    Ok(Json(json!({ "gids": gids })))
+}
+
+async fn detail(State(app): State<App>, Path(gid): Path<String>) -> Reply {
+    Ok(Json(app.rpc("tellStatus", vec![json!(gid)]).await?))
+}
+
+async fn remove(State(app): State<App>, Path(gid): Path<String>) -> Reply {
+    let status = app.rpc("tellStatus", vec![json!(gid), json!(["status"])]).await?;
+    let method = match status["status"].as_str() {
+        Some("complete" | "error" | "removed") => "removeDownloadResult",
+        _ => "forceRemove",
+    };
+    app.rpc(method, vec![json!(gid)]).await?;
+    ok()
+}
+
+async fn action(State(app): State<App>, Path((gid, action)): Path<(String, String)>) -> Reply {
+    let (method, mut extra) = match action.as_str() {
+        "pause" => ("forcePause", vec![]),
+        "resume" => ("unpause", vec![]),
+        "up" => ("changePosition", vec![json!(-1), json!("POS_CUR")]),
+        "down" => ("changePosition", vec![json!(1), json!("POS_CUR")]),
+        "top" => ("changePosition", vec![json!(0), json!("POS_SET")]),
+        _ => return Err(ApiError::bad("unknown action")),
+    };
+    extra.insert(0, json!(gid));
+    app.rpc(method, extra).await?;
+    ok()
+}
+
+async fn bulk(State(app): State<App>, Path(action): Path<String>) -> Reply {
+    let method = match action.as_str() {
+        "pause-all" => "forcePauseAll",
+        "resume-all" => "unpauseAll",
+        "purge" => "purgeDownloadResult",
+        _ => return Err(ApiError::bad("unknown action")),
+    };
+    app.rpc(method, vec![]).await?;
+    ok()
+}
+
+#[derive(Deserialize)]
+struct Range { minutes: Option<i32> }
+
+#[derive(Serialize, sqlx::FromRow)]
+struct Sample { t: i64, down: i64, up: i64 }
+
+async fn speed(State(app): State<App>, Query(r): Query<Range>) -> ApiResult<Json<Vec<Sample>>> {
+    let minutes = r.minutes.unwrap_or(60).clamp(1, 10_080);
+    let bucket = (minutes * 60 / 300).max(5);
+    Ok(Json(sqlx::query_as(
+        "SELECT (floor(extract(epoch FROM at) / $2) * $2)::bigint AS t,
+                avg(down)::bigint AS down, avg(up)::bigint AS up
+         FROM speed_samples WHERE at > now() - make_interval(mins => $1)
+         GROUP BY 1 ORDER BY 1")
+        .bind(minutes).bind(bucket).fetch_all(&app.db).await?))
+}
+
+#[derive(Deserialize)]
+struct Search { #[serde(default)] q: String, #[serde(default)] page: i64 }
+
+#[derive(Serialize, sqlx::FromRow)]
+struct History {
+    gid: String, name: String, uris: Vec<String>, dir: String, status: String,
+    total: i64, completed: i64, error: String, created_at: DateTime<Utc>, finished_at: Option<DateTime<Utc>>,
+}
+
+async fn history(State(app): State<App>, Query(s): Query<Search>) -> ApiResult<Json<Vec<History>>> {
+    Ok(Json(sqlx::query_as(
+        "SELECT gid,name,uris,dir,status,total,completed,error,created_at,finished_at FROM downloads
+         WHERE $1 = '' OR strpos(lower(name), lower($1)) > 0
+         ORDER BY updated_at DESC LIMIT 50 OFFSET $2")
+        .bind(s.q).bind(s.page.clamp(0, 1_000_000) * 50).fetch_all(&app.db).await?))
+}
+
+async fn clear_history(State(app): State<App>) -> Reply {
+    // Purge aria2's results first, otherwise the monitor would record them again.
+    app.rpc("purgeDownloadResult", vec![]).await?;
+    sqlx::query("DELETE FROM downloads WHERE status IN ('complete','error','removed','lost')").execute(&app.db).await?;
+    ok()
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+struct Schedule {
+    id: i64, name: String, uris: Vec<String>, run_at: DateTime<Utc>, repeat_secs: Option<i64>,
+    enabled: bool, last_run: Option<DateTime<Utc>>, last_error: String,
+}
+
+async fn schedules(State(app): State<App>) -> ApiResult<Json<Vec<Schedule>>> {
+    Ok(Json(sqlx::query_as(
+        "SELECT id,name,uris,run_at,repeat_secs,enabled,last_run,last_error FROM schedules ORDER BY enabled DESC, run_at")
+        .fetch_all(&app.db).await?))
+}
+
+#[derive(Deserialize)]
+struct NewSchedule {
+    name: String, uris: Vec<String>, run_at: DateTime<Utc>, repeat_secs: Option<i64>,
+    #[serde(default)] options: Map<String, Value>,
+}
+
+async fn add_schedule(State(app): State<App>, Json(s): Json<NewSchedule>) -> Reply {
+    check_options(&s.options)?;
+    let uris = check_uris(&s.uris)?;
+    if s.repeat_secs.is_some_and(|r| r < 60) { return Err(ApiError::bad("repeat must be at least 60 seconds")); }
+    sqlx::query("INSERT INTO schedules (name,uris,options,run_at,repeat_secs) VALUES ($1,$2,$3,$4,$5)")
+        .bind(if s.name.trim().is_empty() { "Untitled" } else { s.name.trim() })
+        .bind(uris).bind(sqlx::types::Json(s.options)).bind(s.run_at).bind(s.repeat_secs)
+        .execute(&app.db).await?;
+    ok()
+}
+
+async fn delete_schedule(State(app): State<App>, Path(id): Path<i64>) -> Reply {
+    sqlx::query("DELETE FROM schedules WHERE id=$1").bind(id).execute(&app.db).await?;
+    ok()
+}
+
+async fn get_settings(State(app): State<App>) -> Json<Settings> { Json(app.cfg().masked()) }
+
+async fn put_settings(State(app): State<App>, Json(mut s): Json<Settings>) -> Reply {
+    s.restore_secrets(&app.cfg());
+    s.validate().map_err(ApiError::bad)?;
+    app.save_settings(&s).await?;
+    // Saved either way; report it if aria2 refused or is offline.
+    let warning = app.apply_aria2_options().await.err().map(|e| format!("{e:#}"));
+    Ok(Json(json!({ "ok": true, "warning": warning })))
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+struct Log { at: DateTime<Utc>, event: String, channel: String, message: String, ok: bool, error: String }
+
+async fn notifications(State(app): State<App>) -> ApiResult<Json<Vec<Log>>> {
+    Ok(Json(sqlx::query_as("SELECT at,event,channel,message,ok,error FROM notification_log ORDER BY id DESC LIMIT 50")
+        .fetch_all(&app.db).await?))
+}
+
+async fn test_channel(State(app): State<App>, Path(channel): Path<String>) -> Reply {
+    if !notify::CHANNELS.contains(&channel.as_str()) { return Err(ApiError::bad("unknown channel")); }
+    notify::send(&app.cfg(), &channel, "test", "Test notification from AriaDeck").await?;
+    ok()
+}
+
+async fn password(State(app): State<App>, Extension(user): Extension<User>, Json(p): Json<auth::Password>) -> Reply {
+    auth::change_password(&app, user, p).await?;
+    ok()
+}
+

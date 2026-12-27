@@ -1,0 +1,5 @@
+FROM alpine:3.23
+RUN apk add --no-cache aria2 ca-certificates && adduser -D -u 1000 aria2 \
+ && mkdir -p /data /downloads && chown aria2:aria2 /data /downloads
+USER aria2
+CMD ["sh", "-c", "touch /data/session && exec aria2c --enable-rpc --rpc-listen-all=true --rpc-secret=\"$RPC_SECRET\" --dir=/downloads --input-file=/data/session --save-session=/data/session --save-session-interval=30 --dht-file-path=/data/dht.dat --console-log-level=warn"]

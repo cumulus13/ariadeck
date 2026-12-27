@@ -1,0 +1,39 @@
+services:
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ariadeck
+      POSTGRES_USER: ariadeck
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes: [pgdata:/var/lib/postgresql]
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U ariadeck]
+      interval: 5s
+      retries: 20
+
+  aria2:
+    build: { context: ., dockerfile: Dockerfile.aria2 }
+    restart: unless-stopped
+    environment:
+      RPC_SECRET: ${RPC_SECRET:?set RPC_SECRET in .env}
+    volumes: [aria2data:/data, downloads:/downloads]
+    ports: ["6881-6889:6881-6889", "6881-6889:6881-6889/udp"]
+
+  ariadeck:
+    build: .
+    image: ariadeck:local
+    restart: unless-stopped
+    depends_on:
+      postgres: { condition: service_healthy }
+    environment:
+      DATABASE_URL: postgres://ariadeck:${POSTGRES_PASSWORD}@postgres:5432/ariadeck
+      ARIA2_RPC_URL: http://aria2:6800/jsonrpc
+      ARIA2_RPC_SECRET: ${RPC_SECRET}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+    ports: ["127.0.0.1:8210:8210"]
+
+volumes:
+  pgdata:
+  aria2data:
+  downloads:
