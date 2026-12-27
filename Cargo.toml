@@ -1,6 +1,6 @@
 [package]
 name = "ariadeck"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 rust-version = "1.91"
 description = "Self-hosted web dashboard for aria2c: queue, speed graphs, history, scheduling and notifications, backed by PostgreSQL"

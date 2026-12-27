@@ -184,7 +184,8 @@ mod tests {
 
     #[test]
     fn secrets_round_trip_through_mask() {
-        let mut s = Settings::default();
+        // let mut s = Settings::default();
+        let s = Settings { rpc_secret: "abc".into(), ..Default::default() };
         s.rpc_secret = "abc".into();
         let mut incoming = s.masked();
         assert_eq!(incoming.rpc_secret, MASK);
