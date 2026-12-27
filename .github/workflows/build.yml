@@ -79,8 +79,66 @@ jobs:
           path: target/${{ matrix.target }}/release/ariadeck${{ matrix.ext }}
           if-no-files-found: error
 
-  docker:
+  release:
     needs: [test, build]
+    if: ${{ always() && needs.test.result == 'success' && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      released: ${{ steps.meta.outputs.should_release }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            TAG="$GITHUB_REF_NAME"
+            SHOULD_RELEASE=true
+          else
+            TAG="v${VERSION}"
+            if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              echo "Release $TAG already exists — skipping."
+              SHOULD_RELEASE=false
+            else
+              SHOULD_RELEASE=true
+            fi
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "should_release=$SHOULD_RELEASE" >> "$GITHUB_OUTPUT"
+      - if: steps.meta.outputs.should_release == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+      - if: steps.meta.outputs.should_release == 'true'
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          shopt -s nullglob
+          mkdir -p out
+          for dir in artifacts/*/; do
+            name=$(basename "$dir")
+            chmod +x "$dir"/*
+            tar -C "$dir" -czf "out/ariadeck-${TAG}-${name}.tar.gz" .
+          done
+          if [ -z "$(ls -A out)" ]; then
+            echo "No release artifacts found" >&2
+            exit 1
+          fi
+          cd out && sha256sum * > SHA256SUMS
+      - if: steps.meta.outputs.should_release == 'true'
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          files: out/*
+          generate_release_notes: true
+
+  docker:
+    needs: [test, build, release]
     if: ${{ always() && needs.test.result == 'success' && github.event_name != 'pull_request' }}
     runs-on: ubuntu-latest
     permissions:
@@ -97,6 +155,26 @@ jobs:
           name: linux-arm64
           path: dist/arm64
       - run: chmod +x dist/amd64/ariadeck dist/arm64/ariadeck
+      - id: tags
+        env:
+          RELEASE_RESULT: ${{ needs.release.result }}
+          RELEASED: ${{ needs.release.outputs.released }}
+          TAG: ${{ needs.release.outputs.tag }}
+        run: |
+          REPO="ghcr.io/${GITHUB_REPOSITORY,,}"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            TAGS="${REPO}:${GITHUB_REF_NAME}"$'\n'"${REPO}:latest"
+          else
+            TAGS="${REPO}:master"$'\n'"${REPO}:edge"
+            if [[ "$RELEASE_RESULT" == "success" && "$RELEASED" == "true" && -n "$TAG" ]]; then
+              TAGS+=$'\n'"${REPO}:${TAG}"$'\n'"${REPO}:latest"
+            fi
+          fi
+          {
+            echo "list<<EOF"
+            echo "$TAGS"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
       - uses: docker/setup-qemu-action@v4
       - uses: docker/setup-buildx-action@v4
       - uses: docker/login-action@v4
@@ -109,41 +187,39 @@ jobs:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: |
-            ghcr.io/${{ github.repository }}:${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'master' }}
-            ghcr.io/${{ github.repository }}:${{ startsWith(github.ref, 'refs/tags/') && 'latest' || 'edge' }}
-
-  release:
-    needs: [test, build]
-    if: ${{ always() && needs.test.result == 'success' && startsWith(github.ref, 'refs/tags/v') }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          path: artifacts
-      - run: |
-          shopt -s nullglob
-          mkdir -p out
-          for dir in artifacts/*/; do
-            name=$(basename "$dir")
-            chmod +x "$dir"/*
-            tar -C "$dir" -czf "out/ariadeck-${GITHUB_REF_NAME}-${name}.tar.gz" .
-          done
-          cd out && sha256sum * > SHA256SUMS
-      - uses: softprops/action-gh-release@v3
-        with:
-          files: out/*
-          generate_release_notes: true
+          tags: ${{ steps.tags.outputs.list }}
 
   crates:
     needs: [test, build]
-    if: ${{ always() && needs.test.result == 'success' && needs.build.result == 'success' && startsWith(github.ref, 'refs/tags/v') }}
+    if: ${{ always() && needs.test.result == 'success' && needs.build.result == 'success' && github.event_name != 'pull_request' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - run: cargo publish --allow-dirty
+      - id: meta
+        run: |
+          NAME=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["name"])')
+          VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
+          STATUS=$(curl -sS -o /dev/null -w '%{http_code}' \
+            -A "${NAME}-ci (https://github.com/${GITHUB_REPOSITORY})" \
+            "https://crates.io/api/v1/crates/${NAME}/${VERSION}")
+          if [ "$STATUS" = "200" ]; then
+            echo "${NAME} ${VERSION} already exists on crates.io — skipping."
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
+          elif [ "$STATUS" = "404" ]; then
+            echo "${NAME} ${VERSION} not on crates.io yet — will publish."
+            echo "should_publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Unexpected HTTP status $STATUS from crates.io" >&2
+            exit 1
+          fi
+      - if: steps.meta.outputs.should_publish == 'true'
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - if: steps.meta.outputs.should_publish == 'true'
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
+            echo "ERROR: Secret CARGO_REGISTRY_TOKEN belum diset di repo Settings -> Secrets and variables -> Actions." >&2
+            exit 1
+          fi
+          cargo publish --allow-dirty
