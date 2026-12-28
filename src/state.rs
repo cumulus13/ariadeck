@@ -8,6 +8,7 @@ use tokio::sync::{broadcast, watch, Mutex};
 pub struct Inner {
     pub db: PgPool,
     pub aria2: Aria2,
+    pub daemon: crate::daemon::Daemon,
     pub settings: watch::Sender<Arc<Settings>>,
     /// Server-sent events: snapshots, toasts and settings reloads.
     pub events: broadcast::Sender<Value>,
@@ -24,12 +25,8 @@ impl Inner {
         self.aria2.call(&s.rpc_url, &s.rpc_secret, method, params).await
     }
 
-    pub async fn apply_aria2_options(&self) -> Result<()> {
-        let s = self.cfg();
-        if !s.aria2_options.is_empty() {
-            self.rpc("changeGlobalOption", vec![json!(s.aria2_options)]).await?;
-        }
-        Ok(())
+    pub async fn apply_aria2_options(self: &Arc<Self>) -> Result<Vec<String>> {
+        self.daemon.sync(self).await
     }
 
     pub async fn save_settings(&self, s: &Settings) -> sqlx::Result<()> {

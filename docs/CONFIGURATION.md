@@ -8,6 +8,11 @@
 | ADMIN_USERNAME / ADMIN_PASSWORD | admin / random | first run only |
 | ARIA2_RPC_URL / ARIA2_RPC_SECRET | localhost:6800 / empty | first run only, then edit in Settings |
 | COOKIE_SECURE | false | `true` behind HTTPS |
+| ARIA2_MANAGED | false | run aria2c as a child process |
+| ARIA2_BIN | aria2c | executable used in managed mode |
+| ARIADECK_DATA | ariadeck-data | generated aria2.conf, session, console log |
+| ARIA2_CONF | none | existing aria2.conf, imported once, never modified |
+| ARIA2_ALLOW_HOOKS | false | allow `on-download-*` (these run programs on the host) |
 | RUST_LOG | info | log filter |
 
 Forgot the password: `ariadeck reset-password` (with `DATABASE_URL`, and `ADMIN_USERNAME` if changed).
@@ -16,15 +21,22 @@ Forgot the password: `ariadeck reset-password` (with `DATABASE_URL`, and `ADMIN_
 Stored in `app_settings` (one JSONB row). Saving in the UI, or updating the row in SQL, takes effect
 immediately through `LISTEN/NOTIFY`. Invalid rows are ignored and logged.
 
-**aria2 options** are sent with `aria2.changeGlobalOption`, on save and on every reconnect.
-`max-concurrent-downloads` is the queue size. Deleting a line does not reset aria2; set the value you want.
-Options starting with `on-` or `rpc-`, and file-related ones such as `log` or `conf-path`, are refused.
-Startup-only aria2 options (ports, session file) belong on the aria2 command line.
+## aria2 options
+The "aria2 options" page has one field per option. An empty field means aria2's default.
+`max-concurrent-downloads` is the queue size.
+
+| Option kind | External aria2 | Managed aria2 |
+|---|---|---|
+| Instant | `changeGlobalOption` | `changeGlobalOption` |
+| Startup-only | stored, not applied | aria2 restarts; the queue is restored from the session |
+
+A configuration that aria2 refuses is rolled back and its error shown.
+`rpc-listen-port` and `rpc-secret` come from Settings; process-control options are reserved.
 
 ## Notifications
 | Channel | Setup |
 |---|---|
-| Growl | host, port 23053, password; enable network notifications in Growl |
+| Growl | host, port 23053, password, icon type (auto, binary, dataurl, url, none), optional custom icon |
 | Telegram | create a bot with @BotFather, send it a message, use your chat ID |
 | Gmail | smtp.gmail.com, port 587, 2-Step Verification plus an app password |
 | ntfy | full topic URL, optional access token |
@@ -38,6 +50,8 @@ Schedule times are picked in the browser's local time. A repeat missed while off
 continues on its original rhythm. Windows use the configured timezone; a window ending before it starts
 runs overnight and belongs to its starting day. Pause windows also pause downloads added during them,
 and resume only what they paused.
+
+The "Send test" buttons use the values in the form, saved or not.
 
 ## 👤 Author
         

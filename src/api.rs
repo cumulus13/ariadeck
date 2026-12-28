@@ -1,4 +1,4 @@
-use crate::{auth::{self, User}, error::{ApiError, ApiResult}, notify, settings::{option_allowed, Settings}, state::App};
+use crate::{daemon, auth::{self, User}, error::{ApiError, ApiResult}, notify, settings::{option_allowed, Settings}, state::App};
 use axum::{
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{header, HeaderValue},
@@ -32,6 +32,7 @@ pub fn router(app: App) -> Router {
         .route("/notifications", get(notifications))
         .route("/notifications/test/{channel}", post(test_channel))
         .route("/password", post(password))
+        .route("/aria2/options", get(get_options).put(put_options))
         .route_layer(middleware::from_fn_with_state(app.clone(), auth::require));
 
     Router::new()
@@ -230,13 +231,49 @@ async fn delete_schedule(State(app): State<App>, Path(id): Path<i64>) -> Reply {
 
 async fn get_settings(State(app): State<App>) -> Json<Settings> { Json(app.cfg().masked()) }
 
-async fn put_settings(State(app): State<App>, Json(mut s): Json<Settings>) -> Reply {
-    s.restore_secrets(&app.cfg());
+async fn commit(app: &App, mut s: Settings) -> Reply {
+    let old = app.cfg();
+    s.restore_secrets(&old).map_err(ApiError::bad)?;
+    s.normalize();
     s.validate().map_err(ApiError::bad)?;
     app.save_settings(&s).await?;
-    // Saved either way; report it if aria2 refused or is offline.
-    let warning = app.apply_aria2_options().await.err().map(|e| format!("{e:#}"));
+    let warning = match app.apply_aria2_options().await {
+        Ok(skipped) if skipped.is_empty() => None,
+        Ok(skipped) => Some(format!("saved, but these need ARIA2_MANAGED=true (or an aria2 restart with them): {}", skipped.join(", "))),
+        // Managed aria2 refused the configuration: roll back so it stays runnable.
+        Err(e) if app.daemon.managed => {
+            app.save_settings(&old).await?;
+            return Err(ApiError::bad(format!("not applied: {e:#}")));
+        }
+        Err(e) => Some(format!("saved, but aria2 said: {e:#}")),
+    };
     Ok(Json(json!({ "ok": true, "warning": warning })))
+}
+
+async fn put_settings(State(app): State<App>, Json(s): Json<Settings>) -> Reply { commit(&app, s).await }
+
+async fn get_options(State(app): State<App>) -> Reply {
+    let hooks = std::env::var("ARIA2_ALLOW_HOOKS").is_ok_and(|v| v == "true");
+    let current = app.rpc("getGlobalOption", vec![]).await.unwrap_or_default();
+    let stored = app.cfg().masked().aria2_options;
+    let options: Vec<Value> = daemon::CATALOG.iter().map(|o| {
+        let mut v = json!(o);
+        let secret = o.name.ends_with("passwd") || o.name == "rpc-secret";
+        v["current"] = if secret { json!("") } else { current[&o.name].clone() };
+        v["value"] = json!(stored.get(&o.name));
+        v["locked"] = json!(daemon::locked(&o.name, hooks));
+        v
+    }).collect();
+    Ok(Json(json!({ "managed": app.daemon.managed, "options": options })))
+}
+
+#[derive(Deserialize)]
+struct Options { options: std::collections::BTreeMap<String, String> }
+
+async fn put_options(State(app): State<App>, Json(o): Json<Options>) -> Reply {
+    let mut s = (*app.cfg()).clone();
+    s.aria2_options = o.options;
+    commit(&app, s).await
 }
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -247,9 +284,12 @@ async fn notifications(State(app): State<App>) -> ApiResult<Json<Vec<Log>>> {
         .fetch_all(&app.db).await?))
 }
 
-async fn test_channel(State(app): State<App>, Path(channel): Path<String>) -> Reply {
+/// Tests the values currently in the form, saved or not.
+async fn test_channel(State(app): State<App>, Path(channel): Path<String>, Json(mut s): Json<Settings>) -> Reply {
     if !notify::CHANNELS.contains(&channel.as_str()) { return Err(ApiError::bad("unknown channel")); }
-    notify::send(&app.cfg(), &channel, "test", "Test notification from AriaDeck").await?;
+    s.restore_secrets(&app.cfg()).map_err(ApiError::bad)?;
+    s.normalize();
+    notify::send(&s, &channel, "test", "Test notification from AriaDeck").await?;
     ok()
 }
 

@@ -50,7 +50,24 @@ pub async fn send(s: &Settings, channel: &str, event: &str, message: &str) -> Re
         .context("timed out")?
 }
 
+/// Name the empty field instead of letting a library fail with a cryptic parse error.
+fn require(s: &Settings, channel: &str) -> Result<()> {
+    let fields: Vec<(&str, &str)> = match channel {
+        "gntp" => vec![("host", &s.gntp.host)],
+        "telegram" => vec![("bot token", &s.telegram.bot_token), ("chat ID", &s.telegram.chat_id)],
+        "email" => vec![("SMTP host", &s.email.host), ("username", &s.email.username), ("app password", &s.email.password), ("To", &s.email.to)],
+        "webhook" => vec![("URL", &s.webhook.url)],
+        "ntfy" => vec![("topic URL", &s.ntfy.url)],
+        _ => vec![],
+    };
+    if let Some((name, _)) = fields.into_iter().find(|(_, v)| v.is_empty()) {
+        bail!("{channel}: {name} is empty");
+    }
+    Ok(())
+}
+
 async fn deliver(s: &Settings, channel: &str, event: &str, message: &str) -> Result<()> {
+    require(s, channel)?;
     let title = format!("AriaDeck: {}", event.replace('_', " "));
     let http = reqwest::Client::new();
     // URLs can embed tokens, so strip them from errors before they are logged.
@@ -58,18 +75,25 @@ async fn deliver(s: &Settings, channel: &str, event: &str, message: &str) -> Res
     match channel {
         "gntp" => gntp(s, event, &title, message).await?,
         "telegram" => {
-            http.post(format!("https://api.telegram.org/bot{}/sendMessage", s.telegram.bot_token))
+            let res = http.post(format!("https://api.telegram.org/bot{}/sendMessage", s.telegram.bot_token))
                 .json(&json!({ "chat_id": s.telegram.chat_id, "text": format!("{title}\n{message}") }))
-                .send().await.map_err(clean)?.error_for_status().map_err(clean)?;
+                .send().await.map_err(clean)?;
+            let status = res.status();
+            if !status.is_success() {
+                let body: serde_json::Value = res.json().await.unwrap_or_default();
+                bail!("Telegram {status}: {}", body["description"].as_str().unwrap_or("no description"));
+            }
         }
         "email" => {
             let e = &s.email;
             let from = if e.from.is_empty() { &e.username } else { &e.from };
-            let mail = Message::builder()
-                .from(from.parse().context("invalid sender address")?)
-                .to(e.to.parse().context("invalid recipient address")?)
-                .subject(&title)
-                .body(message.to_string())?;
+            let mut mail = Message::builder()
+                .from(from.parse().with_context(|| format!("sender '{from}' is not an email address (check Username / From)"))?)
+                .subject(&title);
+            for to in e.to.split([',', ';']).map(str::trim).filter(|t| !t.is_empty()) {
+                mail = mail.to(to.parse().with_context(|| format!("recipient '{to}' is not an email address"))?);
+            }
+            let mail = mail.body(message.to_string())?;
             // Port 465 is implicit TLS; everything else requires STARTTLS.
             let builder = if e.port == 465 {
                 AsyncSmtpTransport::<Tokio1Executor>::relay(&e.host)?
@@ -77,7 +101,7 @@ async fn deliver(s: &Settings, channel: &str, event: &str, message: &str) -> Res
                 AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&e.host)?
             };
             builder.port(e.port)
-                .credentials(Credentials::new(e.username.clone(), e.password.replace(' ', "")))
+                .credentials(Credentials::new(e.username.clone(), e.password.replace(char::is_whitespace, "")))
                 .build().send(mail).await?;
         }
         "webhook" => {
@@ -104,11 +128,57 @@ fn gntp_auth(password: &str, salt: &[u8]) -> String {
     format!(" SHA256:{}.{}", hex::encode_upper(Sha256::digest(key)), hex::encode_upper(salt))
 }
 
-async fn gntp_send(s: &Settings, kind: &str, headers: &str) -> Result<()> {
+fn builtin_icon(event: &str) -> &'static [u8] {
+    macro_rules! icons {
+        ($($name:literal),*) => { match event {
+            $($name => include_bytes!(concat!("../assets/icons/", $name, ".png")),)*
+            _ => include_bytes!("../assets/icons/app.png"),
+        }};
+    }
+    icons!("added", "started", "paused", "resumed", "complete", "error", "removed", "scheduled",
+           "schedule_error", "aria2_down", "aria2_up", "test")
+}
+
+/// Icon header values plus the binary resources they refer to.
+struct Icons {
+    mode: &'static str,
+    custom_url: Option<String>,
+    custom: Option<Vec<u8>>,
+    resources: std::collections::BTreeMap<String, Vec<u8>>,
+}
+
+impl Icons {
+    fn header(&mut self, name: &str, event: &str) -> String {
+        if self.mode == "none" { return String::new(); }
+        if self.mode == "url" {
+            return self.custom_url.as_ref().map(|u| format!("{name}: {u}\r\n")).unwrap_or_default();
+        }
+        let bytes = self.custom.clone().unwrap_or_else(|| builtin_icon(event).to_vec());
+        if self.mode == "dataurl" {
+            use base64::Engine;
+            return format!("{name}: data:image/png;base64,{}\r\n", base64::engine::general_purpose::STANDARD.encode(bytes));
+        }
+        let id = hex::encode(&Sha256::digest(&bytes)[..16]);
+        self.resources.insert(id.clone(), bytes);
+        format!("{name}: x-growl-resource://{id}\r\n")
+    }
+}
+
+async fn gntp_send(s: &Settings, kind: &str, sections: Vec<String>, resources: &std::collections::BTreeMap<String, Vec<u8>>) -> Result<()> {
     let salt: [u8; 16] = rand::random();
-    let packet = format!("GNTP/1.0 {kind} NONE{}\r\n{headers}\r\n\r\n", gntp_auth(&s.gntp.password, &salt));
-    let mut sock = TcpStream::connect((s.gntp.host.as_str(), s.gntp.port)).await?;
-    sock.write_all(packet.as_bytes()).await?;
+    let mut packet = format!("GNTP/1.0 {kind} NONE{}\r\n", gntp_auth(&s.gntp.password, &salt)).into_bytes();
+    for section in sections {
+        packet.extend_from_slice(section.as_bytes());
+        packet.extend_from_slice(b"\r\n");
+    }
+    for (id, bytes) in resources {
+        packet.extend_from_slice(format!("Identifier: {id}\r\nLength: {}\r\n\r\n", bytes.len()).as_bytes());
+        packet.extend_from_slice(bytes);
+        packet.extend_from_slice(b"\r\n\r\n");
+    }
+    let mut sock = TcpStream::connect((s.gntp.host.as_str(), s.gntp.port)).await
+        .with_context(|| format!("cannot reach Growl at {}:{}", s.gntp.host, s.gntp.port))?;
+    sock.write_all(&packet).await?;
     let mut buf = vec![0u8; 2048];
     let n = sock.read(&mut buf).await?;
     let reply = String::from_utf8_lossy(&buf[..n]);
@@ -118,14 +188,49 @@ async fn gntp_send(s: &Settings, kind: &str, headers: &str) -> Result<()> {
     Ok(())
 }
 
-async fn gntp(s: &Settings, event: &str, title: &str, message: &str) -> Result<()> {
-    let mut reg = format!("Application-Name: AriaDeck\r\nNotifications-Count: {}\r\n", crate::settings::EVENTS.len() + 1);
-    for name in crate::settings::EVENTS.iter().copied().chain(["test"]) {
-        reg.push_str(&format!("\r\nNotification-Name: {name}\r\nNotification-Enabled: True\r\n"));
+async fn gntp_attempt(s: &Settings, mode: &'static str, custom_url: Option<String>, custom: Option<Vec<u8>>,
+                      event: &str, title: &str, message: &str) -> Result<()> {
+    let mut icons = Icons { mode, custom_url, custom, resources: Default::default() };
+    let names: Vec<&str> = crate::settings::EVENTS.iter().copied().chain(["test"]).collect();
+    let mut sections = vec![format!("Application-Name: AriaDeck\r\n{}Notifications-Count: {}\r\n",
+        icons.header("Application-Icon", "app"), names.len())];
+    for name in names {
+        sections.push(format!("Notification-Name: {name}\r\nNotification-Enabled: True\r\n{}",
+            icons.header("Notification-Icon", name)));
     }
-    gntp_send(s, "REGISTER", reg.trim_end()).await?;
+    gntp_send(s, "REGISTER", sections, &icons.resources).await?;
+
+    icons.resources.clear();
     let oneline = |v: &str| v.replace(['\r', '\n'], " ");
-    gntp_send(s, "NOTIFY", &format!(
-        "Application-Name: AriaDeck\r\nNotification-Name: {event}\r\nNotification-Title: {}\r\nNotification-Text: {}",
-        oneline(title), oneline(message))).await
+    let body = format!("Application-Name: AriaDeck\r\nNotification-Name: {event}\r\nNotification-Title: {}\r\nNotification-Text: {}\r\n{}",
+        oneline(title), oneline(message), icons.header("Notification-Icon", event));
+    gntp_send(s, "NOTIFY", vec![body], &icons.resources).await
+}
+
+/// `auto`: a custom http(s) icon is sent as a URL; otherwise binary, then data URL, then none,
+/// because Growl implementations differ in which of these they accept.
+async fn gntp(s: &Settings, event: &str, title: &str, message: &str) -> Result<()> {
+    let icon = s.gntp.icon.as_str();
+    let url = (icon.starts_with("http://") || icon.starts_with("https://")).then(|| icon.to_string());
+    let modes: &[&'static str] = match s.gntp.icon_mode.as_str() {
+        "binary" => &["binary"],
+        "dataurl" => &["dataurl"],
+        "url" => &["url"],
+        "none" => &["none"],
+        _ if url.is_some() => &["url", "none"],
+        _ => &["binary", "dataurl", "none"],
+    };
+    let custom = if icon.is_empty() || modes[0] == "url" || modes[0] == "none" {
+        None
+    } else if let Some(u) = &url {
+        Some(reqwest::get(u).await?.error_for_status()?.bytes().await?.to_vec())
+    } else {
+        Some(tokio::fs::read(icon).await.with_context(|| format!("cannot read icon file {icon}"))?)
+    };
+    let mut last = Ok(());
+    for mode in modes {
+        last = gntp_attempt(s, mode, url.clone(), custom.clone(), event, title, message).await;
+        if last.is_ok() { break; }
+    }
+    last
 }

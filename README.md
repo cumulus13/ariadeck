@@ -8,7 +8,8 @@ Self-hosted web dashboard for [aria2](https://aria2.github.io/), written in Rust
 - Persistent history with search and re-download
 - One-off and repeating scheduled downloads; weekly pause or speed-limit windows
 - Notifications: Growl (GNTP), Telegram, email (Gmail app password), ntfy, webhook, in-app
-- Settings apply live, to both AriaDeck and aria2
+- Settings apply live; every aria2c option has its own input field
+- Managed mode: AriaDeck runs aria2c, so startup-only options work too
 - Argon2 login, light and dark theme, single static binary with the UI embedded
 
 ## Quick start (no Docker)
@@ -32,6 +33,18 @@ ariadeck.exe
 
 Open http://127.0.0.1:8210. The first run prints the generated `admin` password
 (or set `ADMIN_PASSWORD`, at least 8 characters).
+
+## Managed mode (all aria2 options)
+Do not start aria2c yourself; let AriaDeck run it. Windows (cmd), with `aria2c.exe` on PATH:
+
+```bat
+set DATABASE_URL=postgres://user:pass@server/ariadeck
+set ARIA2_MANAGED=true
+set ARIA2_RPC_SECRET=CHANGE_ME
+ariadeck.exe
+```
+
+Set `ARIA2_CONF` to import an existing `aria2.conf` once. Set `dir` on the aria2 options page.
 
 ## Documentation
 [Installation](docs/INSTALL.md) · [Configuration](docs/CONFIGURATION.md) · [API](docs/API.md) ·

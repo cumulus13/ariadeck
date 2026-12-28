@@ -1,6 +1,7 @@
 mod api;
 mod aria2;
 mod auth;
+mod daemon;
 mod error;
 mod monitor;
 mod notify;
@@ -27,6 +28,11 @@ ENVIRONMENT
   ARIA2_RPC_URL       first-run RPC endpoint    [http://127.0.0.1:6800/jsonrpc]
   ARIA2_RPC_SECRET    first-run RPC secret
   COOKIE_SECURE       set to 'true' behind HTTPS
+  ARIA2_MANAGED       'true': run aria2c ourselves, all options editable
+  ARIA2_BIN           aria2c executable         [aria2c]
+  ARIADECK_DATA       managed conf and session  [ariadeck-data]
+  ARIA2_CONF          existing aria2.conf to import once
+  ARIA2_ALLOW_HOOKS   'true' allows on-download-* options
   RUST_LOG            log filter                [info]";
 
 #[tokio::main]
@@ -79,6 +85,7 @@ async fn main() -> Result<()> {
     let app: state::App = Arc::new(state::Inner {
         db,
         aria2: aria2::Aria2::new()?,
+        daemon: daemon::Daemon::from_env()?,
         settings: watch::channel(Arc::new(initial.clone())).0,
         events: broadcast::channel(64).0,
         login_failures: Mutex::default(),
@@ -88,6 +95,19 @@ async fn main() -> Result<()> {
         app.save_settings(&initial).await?;
     }
 
+    // One-time import of an existing aria2.conf; the file itself is never modified.
+    if let Ok(path) = env::var("ARIA2_CONF") {
+        let done = sqlx::query("SELECT 1 FROM app_state WHERE key='conf_imported'").fetch_optional(&app.db).await?;
+        if done.is_none() {
+            let text = std::fs::read_to_string(&path).with_context(|| format!("cannot read ARIA2_CONF {path}"))?;
+            let mut s = (*app.cfg()).clone();
+            let hooks = env::var("ARIA2_ALLOW_HOOKS").is_ok_and(|v| v == "true");
+            s.aria2_options.extend(daemon::parse_conf(&text, hooks));
+            app.save_settings(&s).await?;
+            sqlx::query("INSERT INTO app_state (key, value) VALUES ('conf_imported', 'true')").execute(&app.db).await?;
+        }
+    }
+    tokio::spawn(daemon::supervise(app.clone()));
     tokio::spawn(state::watch_settings(app.clone()));
     tokio::spawn(monitor::run(app.clone()));
     tokio::spawn(scheduler::run(app.clone()));
@@ -97,9 +117,10 @@ async fn main() -> Result<()> {
     tracing::info!("listening on http://{bind}");
     // SSE streams never finish on their own, so stop as soon as a signal arrives.
     tokio::select! {
-        r = axum::serve(listener, api::router(app)) => r?,
+        r = axum::serve(listener, api::router(app.clone())) => r?,
         _ = shutdown() => tracing::info!("shutting down"),
     }
+    app.daemon.stop(&app).await;
     Ok(())
 }
 

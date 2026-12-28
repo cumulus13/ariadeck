@@ -47,6 +47,9 @@ jobs:
           bash tests/e2e.sh target/debug/ariadeck
         env:
           DATABASE_URL: postgres://postgres:ci@127.0.0.1:5432/ariadeck
+      - run: PGPASSWORD=ci createdb -h 127.0.0.1 -U postgres managed && tests/e2e_managed.py target/debug/ariadeck
+        env:
+          DATABASE_URL: postgres://postgres:ci@127.0.0.1:5432/managed
 
   build:
     needs: test

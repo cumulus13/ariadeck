@@ -16,7 +16,9 @@ Errors are `{"error": "..."}`.
 | GET /history?q=&page=0, DELETE /history | history |
 | GET, POST /schedules `{name,uris[],run_at,repeat_secs?,options{}}`; DELETE /schedules/{id} | schedules |
 | GET, PUT /settings | settings; secrets read as `********`, sending that keeps them |
-| GET /notifications, POST /notifications/test/{channel} | delivery log, test |
+| GET /notifications | delivery log |
+| POST /notifications/test/{channel} `<settings object>` | test the supplied values without saving |
+| GET /aria2/options, PUT /aria2/options `{options{}}` | option catalogue with values; replace and apply |
 
 `GET /healthz` (no login) checks the database.
 

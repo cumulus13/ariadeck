@@ -28,10 +28,11 @@ services:
       postgres: { condition: service_healthy }
     environment:
       DATABASE_URL: postgres://ariadeck:${POSTGRES_PASSWORD}@postgres:5432/ariadeck
-      ARIA2_RPC_URL: http://aria2:6800/jsonrpc
+      ARIA2_ALLOW_HOOKS: ${ARIA2_ALLOW_HOOKS:-false}
       ARIA2_RPC_SECRET: ${RPC_SECRET}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
-    ports: ["127.0.0.1:8210:8210"]
+    ports: ["127.0.0.1:8210:8210", "6881-6889:6881-6889", "6881-6889:6881-6889/udp"]
+    volumes: [aria2data:/data, downloads:/downloads]
 
 volumes:
   pgdata:

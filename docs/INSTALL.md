@@ -29,6 +29,8 @@ WantedBy=multi-user.target
 ```
 
 ## Keeping the queue across aria2 restarts
+Managed mode (the Docker default) does this automatically. For an external aria2:
+
 Run aria2 with `--input-file=FILE --save-session=FILE --save-session-interval=30` (create the file first).
 Without it, unfinished entries are marked `lost` in History.
 

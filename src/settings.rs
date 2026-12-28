@@ -30,7 +30,13 @@ pub struct Settings {
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Gntp { pub enabled: bool, pub host: String, pub port: u16, pub password: String }
+pub struct Gntp {
+    pub enabled: bool, pub host: String, pub port: u16, pub password: String,
+    /// Custom icon (URL or file path); empty uses the built-in per-event icons.
+    pub icon: String,
+    /// auto | binary | dataurl | url | none
+    pub icon_mode: String,
+}
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Telegram { pub enabled: bool, pub bot_token: String, pub chat_id: String }
@@ -61,7 +67,7 @@ pub struct Window {
 }
 
 impl Default for Gntp {
-    fn default() -> Self { Self { enabled: false, host: "127.0.0.1".into(), port: 23053, password: String::new() } }
+    fn default() -> Self { Self { enabled: false, host: "127.0.0.1".into(), port: 23053, password: String::new(), icon: String::new(), icon_mode: "auto".into() } }
 }
 impl Default for Email {
     fn default() -> Self {
@@ -91,7 +97,9 @@ impl Default for Settings {
     }
 }
 
-/// Options that could run programs, write arbitrary files or cut off the RPC link.
+fn is_secret_option(k: &str) -> bool { k.ends_with("passwd") || k == "rpc-secret" }
+
+/// Per-download options that could run programs, write arbitrary files or cut off the RPC link.
 pub fn option_allowed(key: &str) -> bool {
     const DENY: [&str; 9] = ["conf-path", "log", "daemon", "save-session", "input-file",
         "save-cookies", "load-cookies", "server-stat-of", "stop-with-process"];
@@ -111,15 +119,46 @@ impl Settings {
         for s in c.secrets() {
             if !s.is_empty() { *s = MASK.into(); }
         }
+        for (k, v) in c.aria2_options.iter_mut() {
+            if is_secret_option(k) && !v.is_empty() { *v = MASK.into(); }
+        }
         c
     }
 
     /// Replace masked placeholders with the previously stored values.
-    pub fn restore_secrets(&mut self, old: &Settings) {
-        let mut old = old.clone();
-        for (new, prev) in self.secrets().into_iter().zip(old.secrets()) {
+    pub fn restore_secrets(&mut self, old: &Settings) -> Result<(), String> {
+        let mut prev = old.clone();
+        for (new, prev) in self.secrets().into_iter().zip(prev.secrets()) {
             if new == MASK { *new = prev.clone(); }
+            else if new.contains(MASK) { return Err("a hidden value was partly edited: clear the field and type the whole value".into()); }
         }
+        for (k, v) in self.aria2_options.iter_mut() {
+            if v == MASK { *v = old.aria2_options.get(k).cloned().unwrap_or_default(); }
+        }
+        Ok(())
+    }
+
+    /// Repair the usual copy-and-paste slips before values are stored or tested.
+    pub fn normalize(&mut self) {
+        let trim = |s: &mut String| *s = s.trim().to_string();
+        for s in [&mut self.rpc_url, &mut self.gntp.host, &mut self.gntp.icon, &mut self.telegram.bot_token,
+                  &mut self.telegram.chat_id, &mut self.email.host, &mut self.email.username, &mut self.email.from,
+                  &mut self.email.to, &mut self.webhook.url, &mut self.ntfy.url, &mut self.ntfy.token] {
+            trim(s);
+        }
+        let t = &mut self.telegram.bot_token;
+        let bare = t.trim_start_matches("https://").trim_start_matches("api.telegram.org/");
+        let bare = bare.strip_prefix("bot").unwrap_or(bare);
+        *t = bare.split('/').next().unwrap_or("").to_string();
+        for url in [&mut self.webhook.url, &mut self.ntfy.url] {
+            if !url.is_empty() && !url.contains("://") { *url = format!("http://{url}"); }
+        }
+        let e = &mut self.email;
+        // A bare name in "From" is a display name for the account address.
+        if !e.from.is_empty() && !e.from.contains('@') && e.username.contains('@') {
+            e.from = format!("\"{}\" <{}>", e.from.replace(['"', '\\'], ""), e.username);
+        }
+        self.aria2_options.retain(|_, v| !v.trim().is_empty());
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -129,8 +168,12 @@ impl Settings {
         self.timezone.parse::<Tz>().map_err(|_| format!("unknown timezone {}", self.timezone))?;
         if !(500..=10_000).contains(&self.poll_ms) { return Err("poll interval must be 500-10000 ms".into()); }
         if !(1..=365).contains(&self.retention_days) { return Err("retention must be 1-365 days".into()); }
-        if let Some(k) = self.aria2_options.keys().find(|k| !option_allowed(k)) {
-            return Err(format!("aria2 option '{k}' is not allowed"));
+        let hooks = std::env::var("ARIA2_ALLOW_HOOKS").is_ok_and(|v| v == "true");
+        for (k, v) in &self.aria2_options {
+            if crate::daemon::find(k).is_none() { return Err(format!("unknown aria2 option '{k}'")); }
+            if let Some(why) = crate::daemon::locked(k, hooks) { return Err(format!("'{k}': {why}")); }
+            // A newline would smuggle extra lines into aria2.conf.
+            if v.contains(['\r', '\n']) { return Err(format!("'{k}' must be a single line")); }
         }
         for w in &self.windows {
             if parse_time(&w.start).is_none() || parse_time(&w.end).is_none() {
@@ -188,8 +231,21 @@ mod tests {
         s.rpc_secret = "abc".into();
         let mut incoming = s.masked();
         assert_eq!(incoming.rpc_secret, MASK);
-        incoming.restore_secrets(&s);
+        incoming.restore_secrets(&s).unwrap();
         assert_eq!(incoming.rpc_secret, "abc");
+    }
+
+    #[test]
+    fn pasted_values_are_repaired() {
+        let mut s = Settings::default();
+        s.ntfy.url = " 222.222.222.5:89/androcall ".into();
+        s.telegram.bot_token = "bot123:abc\n".into();
+        s.email.username = "me@gmail.com".into();
+        s.email.from = "Aria Deck".into();
+        s.normalize();
+        assert_eq!(s.ntfy.url, "http://222.222.222.5:89/androcall");
+        assert_eq!(s.telegram.bot_token, "123:abc");
+        assert_eq!(s.email.from, "\"Aria Deck\" <me@gmail.com>");
     }
 
     #[test]

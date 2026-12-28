@@ -1,4 +1,6 @@
 # Changelog
 
-## 0.1.0
-- First release.
+## 0.1.6
+- Every aria2c option as its own input; managed aria2 mode with restart and rollback.
+- "Send test" uses the form values; clear errors for empty fields; secrets no longer autofilled by browsers.
+- GNTP icons with selectable icon type.

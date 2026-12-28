@@ -1,5 +1,6 @@
 # Security
 
+- Managed mode lets the administrator set file paths (`log`, `save-session`, `dir`). Hooks need `ARIA2_ALLOW_HOOKS=true`.
 - Single trusted administrator. Anyone signed in can choose the download folder and notification targets.
 - Notification secrets and the RPC secret are masked in the API but stored unencrypted in PostgreSQL.
 - Login is throttled per username (5 failures, 5 minutes); an attacker who knows the name can trigger it.

@@ -170,6 +170,7 @@ async function detail(gid) {
 }
 const lines = (s) => s.split('\n').map((x) => x.trim()).filter(Boolean);
 function addDialog() {
+  const extra = {};
   const uris = h('textarea', { placeholder: 'One link per line: http, https, ftp, sftp or magnet' });
   const file = h('input', { type: 'file', accept: '.torrent,.metalink,.meta4' });
   const dir = h('input', { placeholder: 'aria2 default' }), out = h('input', { placeholder: 'from link' }), limit = h('input', { placeholder: 'e.g. 500K, 2M' });
@@ -178,6 +179,7 @@ function addDialog() {
     if (dir.value) options.dir = dir.value;
     if (out.value) options.out = out.value;
     if (limit.value) options['max-download-limit'] = limit.value;
+    for (const [k, el] of Object.entries(extra)) if (el.value) options[k] = el.value;
     const body = { options }, f = file.files[0];
     if (f) {
       const b64 = await new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result.split(',')[1]); r.onerror = no; r.readAsDataURL(f); });
@@ -186,6 +188,7 @@ function addDialog() {
     if (await run(() => api('/downloads', 'POST', body), 'Added to queue')) dialog.close();
   };
   openDialog('Add downloads', uris, h('label', {}, 'Or a torrent / metalink file', file), h('label', {}, 'Folder', dir), h('label', {}, 'File name', out), h('label', {}, 'Speed limit', limit),
+    h('details', {}, h('summary', {}, 'More options for this download'), ['split', 'max-connection-per-server', 'referer', 'user-agent', 'header', 'http-user', 'http-passwd', 'all-proxy', 'checksum', 'select-file', 'seed-time', 'seed-ratio'].map((k) => h('label', {}, k, extra[k] = h('input', { autocomplete: 'off', className: k.includes('passwd') ? 'secret' : '' })))),
     h('div', { className: 'bar' }, button('Add to queue', submit, 'primary')));
 }
 
@@ -235,12 +238,14 @@ async function settingsView() {
   if (!s) return;
   const field = (obj, key, label, type = 'text') => {
     if (type === 'checkbox') return h('label', { className: 'check' }, h('input', { type, checked: obj[key], onchange: (e) => { obj[key] = e.target.checked; } }), label);
-    return h('label', {}, label, h('input', { type, value: obj[key] ?? '', autocomplete: 'off', oninput: (e) => { obj[key] = type === 'number' ? +e.target.value : e.target.value; } }));
+    // Secrets are masked with CSS: real password inputs get silently overwritten by browser autofill.
+    const secret = type === 'password';
+    return h('label', {}, label, h('input', { type: secret ? 'text' : type, className: secret ? 'secret' : '', value: obj[key] ?? '', autocomplete: 'off', spellcheck: false,
+      onfocus: (e) => { if (e.target.value === '********') e.target.select(); },
+      oninput: (e) => { obj[key] = type === 'number' ? +e.target.value : e.target.value; } }));
   };
   const group = (title, ...kids) => h('fieldset', {}, h('legend', {}, title), ...kids);
-  const test = (ch) => h('div', {}, button('Send test', () => run(() => api(`/notifications/test/${ch}`, 'POST'), 'Test sent'))) ;
-  const o = s.aria2_options;
-  const options = h('textarea', { value: Object.entries(o).map(([k, v]) => `${k}=${v}`).join('\n') });
+  const test = (ch) => h('div', {}, button('Send test', () => run(() => api(`/notifications/test/${ch}`, 'POST', s), 'Test sent. Press Save settings to keep these values.')));
   const windows = h('div', { className: 'wide' });
   const days = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
   const drawWindows = () => windows.replaceChildren(...s.windows.map((w, i) => h('div', { className: 'bar' },
@@ -251,32 +256,74 @@ async function settingsView() {
     button('Delete window', () => { s.windows.splice(i, 1); drawWindows(); }))));
   drawWindows();
   const save = async () => {
-    s.aria2_options = Object.fromEntries(lines(options.value).filter((l) => l.includes('=')).map((l) => [l.slice(0, l.indexOf('=')).trim(), l.slice(l.indexOf('=') + 1).trim()]));
     savedAt = Date.now();
     const r = await run(() => api('/settings', 'PUT', s));
-    if (r) toast(r.warning ? `Saved, but aria2 said: ${r.warning}` : 'Settings saved and applied', r.warning ? 'error' : '');
+    if (r) toast(r.warning ? r.warning : 'Settings saved and applied', r.warning ? 'error' : '');
   };
   const pw = { current: '', new: '' }, log = h('div');
   run(() => api('/notifications')).then((list) => log.replaceChildren(table(['Time', 'Channel', 'Event', 'Result'], (list || []).map((n) => h('tr', {}, h('td', {}, when(n.at)), h('td', {}, n.channel), h('td', { title: n.message }, n.event), h('td', { className: n.ok ? '' : 'bad' }, n.ok ? 'sent' : n.error))), 'No notifications sent yet.')));
   main.replaceChildren(
     group('aria2 connection', field(s, 'rpc_url', 'RPC URL'), field(s, 'rpc_secret', 'RPC secret', 'password'),
-      h('label', { className: 'wide' }, 'Global options, one key=value per line (max-concurrent-downloads sets the queue size)', options)),
+      h('div', { className: 'wide meta' }, 'Every aria2c option has its own field on the ', h('a', { href: '#aria2' }, 'aria2 options'), ' page.')),
     group('General', field(s, 'timezone', 'Timezone'), field(s, 'poll_ms', 'Refresh interval (ms)', 'number'), field(s, 'retention_days', 'Keep speed history (days)', 'number')),
     group('Weekly bandwidth windows', windows, h('div', {}, button('Add window', () => { s.windows.push({ name: 'Night', days: [0, 1, 2, 3, 4, 5, 6], start: '08:00', end: '17:00', action: 'limit', limit: '1M' }); drawWindows(); }))),
     group('Notify me when', Object.keys(s.events).map((k) => field(s.events, k, k.replace('_', ' '), 'checkbox'))),
-    group('Growl (GNTP)', field(s.gntp, 'enabled', 'Enabled', 'checkbox'), field(s.gntp, 'host', 'Host'), field(s.gntp, 'port', 'Port', 'number'), field(s.gntp, 'password', 'Password', 'password'), test('gntp')),
+    group('Growl (GNTP)', field(s.gntp, 'enabled', 'Enabled', 'checkbox'), field(s.gntp, 'host', 'Host'), field(s.gntp, 'port', 'Port', 'number'), field(s.gntp, 'password', 'Password', 'password'),
+      h('label', {}, 'Icon type', h('select', { onchange: (e) => { s.gntp.icon_mode = e.target.value; } }, ['auto', 'binary', 'dataurl', 'url', 'none'].map((m) => h('option', { selected: m === s.gntp.icon_mode }, m)))),
+      field(s.gntp, 'icon', 'Custom icon: URL or file path (empty = per-event icons)'), test('gntp')),
     group('Telegram', field(s.telegram, 'enabled', 'Enabled', 'checkbox'), field(s.telegram, 'bot_token', 'Bot token', 'password'), field(s.telegram, 'chat_id', 'Chat ID'), test('telegram')),
     group('Email (Gmail: use an app password)', field(s.email, 'enabled', 'Enabled', 'checkbox'), field(s.email, 'host', 'SMTP host'), field(s.email, 'port', 'Port', 'number'), field(s.email, 'username', 'Username'), field(s.email, 'password', 'App password', 'password'), field(s.email, 'from', 'From'), field(s.email, 'to', 'To'), test('email')),
     group('Webhook', field(s.webhook, 'enabled', 'Enabled', 'checkbox'), field(s.webhook, 'url', 'URL', 'password'), test('webhook')),
     group('ntfy', field(s.ntfy, 'enabled', 'Enabled', 'checkbox'), field(s.ntfy, 'url', 'Topic URL'), field(s.ntfy, 'token', 'Token', 'password'), test('ntfy')),
-    h('div', { className: 'bar' }, button('Save settings', save, 'primary'), h('span', { className: 'meta' }, 'Save before sending a test.')),
+    h('div', { className: 'bar savebar' }, button('Save settings', save, 'primary')),
     group('Change password', field(pw, 'current', 'Current password', 'password'), field(pw, 'new', 'New password', 'password'),
       h('div', {}, button('Change password', async () => { if (await run(() => api('/password', 'POST', pw), 'Password changed, sign in again')) showLogin(); }))),
     h('h2', {}, 'Recent notifications'), log);
 }
 
+/* aria2 options: one input per option, grouped like aria2's own help. */
+async function aria2View() {
+  const data = await run(() => api('/aria2/options'));
+  if (!data || view !== 'aria2') return;
+  const values = {};
+  for (const o of data.options) if (o.value != null) values[o.name] = o.value;
+  const set = (name, v) => { if (v === '') delete values[name]; else values[name] = v; };
+  const item = (o) => {
+    const value = values[o.name] ?? '';
+    const hint = o.current || o.default || '';
+    const props = { name: o.name, disabled: !!o.locked, onchange: (e) => set(o.name, e.target.value) };
+    let input;
+    const choices = o.choices.length ? o.choices : ['true', 'false'].includes(o.default) ? ['true', 'false'] : null;
+    if (choices) {
+      input = h('select', props, h('option', { value: '' }, hint ? `default (${hint})` : 'default'), choices.map((c) => h('option', { value: c, selected: c === value }, c)));
+      input.value = value;
+    } else input = h('input', { ...props, value, placeholder: hint, autocomplete: 'off', spellcheck: false, className: /passwd|secret/.test(o.name) ? 'secret' : '' });
+    const tag = o.locked || (o.live ? 'applies instantly' : data.managed ? 'restarts aria2' : 'needs managed mode');
+    const el = h('div', { className: 'opt' }, h('label', {}, h('b', {}, o.name), input), h('span', { className: 'meta' }, tag), h('details', {}, h('summary', {}, 'What it does'), h('p', { className: 'meta' }, o.help)));
+    el.dataset.find = `${o.name} ${o.help}`.toLowerCase();
+    return el;
+  };
+  const order = ['general', 'http', 'ftp', 'bittorrent', 'metalink', 'rpc', 'file', 'cookie', 'checksum', 'hook'];
+  const groups = [...new Set([...order, ...data.options.map((o) => o.category)])]
+    .map((c) => [c, data.options.filter((o) => o.category === c)]).filter(([, l]) => l.length)
+    .map(([c, l]) => h('fieldset', {}, h('legend', {}, `${c} (${l.length})`), l.map(item)));
+  const filterBy = (q) => groups.forEach((g) => {
+    let any = false;
+    g.querySelectorAll('.opt').forEach((el) => { el.hidden = !el.dataset.find.includes(q); any ||= !el.hidden; });
+    g.hidden = !any;
+  });
+  const save = async () => {
+    const r = await run(() => { savedAt = Date.now(); return api('/aria2/options', 'PUT', { options: values }); });
+    if (r) { toast(r.warning || 'aria2 options applied', r.warning ? 'error' : ''); if (view === 'aria2') aria2View(); }
+  };
+  main.replaceChildren(
+    h('div', { className: 'bar savebar top' }, h('input', { className: 'grow', type: 'search', placeholder: `Search ${data.options.length} options`, oninput: (e) => filterBy(e.target.value.toLowerCase()) }), button('Save and apply', save, 'primary')),
+    h('p', { className: 'meta' }, data.managed ? 'AriaDeck runs aria2c: every option can be applied here.' : 'External aria2: only instant options can be applied. Set ARIA2_MANAGED=true to apply all of them.'),
+    ...groups);
+}
+
 /* Session and routing */
-const views = { downloads: downloadsView, history: historyView, schedule: scheduleView, settings: settingsView };
+const views = { downloads: downloadsView, history: historyView, schedule: scheduleView, aria2: aria2View, settings: settingsView };
 function route() {
   if (!source) return;
   view = views[location.hash.slice(1)] ? location.hash.slice(1) : 'downloads';
