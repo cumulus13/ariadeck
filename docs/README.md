@@ -2,6 +2,12 @@
 
 Self-hosted web dashboard for [aria2](https://aria2.github.io/), written in Rust (Axum) with PostgreSQL.
 
+<p align="center">
+  <a href="https://raw.githubusercontent.com/licface15/images/refs/heads/main/ariadeck/demo.png" target="_blank">
+    <img src="https://raw.githubusercontent.com/licface15/images/refs/heads/main/ariadeck/demo.png" width="100%" alt="Screenshot">
+  </a>
+</p>
+
 ## Features
 - Download queue (default: one at a time), reorder, pause, resume, remove; torrent and metalink upload
 - Live speed graph, 1 h / 24 h / 7 d history, per-download sparklines
@@ -11,6 +17,12 @@ Self-hosted web dashboard for [aria2](https://aria2.github.io/), written in Rust
 - Settings apply live; every aria2c option has its own input field
 - Managed mode: AriaDeck runs aria2c, so startup-only options work too
 - Argon2 login, light and dark theme, single static binary with the UI embedded
+
+## Install on Linux
+```sh
+curl -fsSL https://cumulus13.github.io/ariadeck/install.sh | sudo sh
+```
+Available after the first release, see [docs/PACKAGING.md](docs/PACKAGING.md).
 
 ## Quick start (no Docker)
 Requires PostgreSQL 14+ and aria2 1.36+.
@@ -45,6 +57,17 @@ ariadeck.exe
 ```
 
 Set `ARIA2_CONF` to import an existing `aria2.conf` once. Set `dir` on the aria2 options page.
+
+## Terminal client
+`ariadeck-cli` talks to the same API as the web UI.
+
+```sh
+ariadeck-cli login admin          # once; --url http://host:8210 for a remote server
+ariadeck-cli                      # interactive mode, press ? for keys
+ariadeck-cli add "https://example.com/file.iso" --limit 2M
+```
+
+See [docs/CLI.md](docs/CLI.md).
 
 ## Documentation
 [Installation](docs/INSTALL.md) · [Configuration](docs/CONFIGURATION.md) · [API](docs/API.md) ·

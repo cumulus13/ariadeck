@@ -1,0 +1,20 @@
+[Unit]
+Description=AriaDeck web dashboard for aria2c
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+User=ariadeck
+Group=ariadeck
+EnvironmentFile=/etc/ariadeck/ariadeck.env
+StateDirectory=ariadeck
+WorkingDirectory=/var/lib/ariadeck
+ExecStart=/usr/bin/ariadeck
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=full
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

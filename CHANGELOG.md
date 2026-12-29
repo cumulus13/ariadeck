@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.1.12
+- deb, rpm, apk and Arch packages; signed package repositories on GitHub Pages.
+
 ## 0.1.10
 - `ariadeck-cli`: subcommands and a full-screen interactive mode with speed graphs.
 

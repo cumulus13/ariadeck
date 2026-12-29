@@ -112,9 +112,61 @@ jobs:
             target/${{ matrix.target }}/release/ariadeck-cli${{ matrix.ext }}
           if-no-files-found: error
 
-  release:
+  # deb, rpm, apk and Arch packages from the static Linux binaries.
+  packages:
     needs: [test, build]
     if: ${{ always() && needs.test.result == 'success' && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-latest
+    env:
+      NFPM_VERSION: 2.49.2
+      GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+      APK_PRIVATE_KEY: ${{ secrets.APK_PRIVATE_KEY }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: linux-*
+          path: linux
+      - name: Install nfpm (checksum verified)
+        run: |
+          base="https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}"
+          file="nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
+          curl -fsSLO "$base/$file"
+          curl -fsSLO "$base/checksums.txt"
+          grep " $file\$" checksums.txt | sha256sum -c
+          sudo tar -xzf "$file" -C /usr/local/bin nfpm
+      - name: Build packages
+        run: |
+          for arch in amd64 arm64; do
+            [ -d "linux/linux-$arch" ] || continue
+            mkdir -p "dist/$arch" && cp "linux/linux-$arch/"* "dist/$arch/" && chmod +x "dist/$arch/"*
+          done
+          umask 077
+          if [ -n "$GPG_PRIVATE_KEY" ]; then
+            printf '%s\n' "$GPG_PRIVATE_KEY" > "$RUNNER_TEMP/gpg.asc"
+            export GPG_KEY_FILE="$RUNNER_TEMP/gpg.asc"
+          else
+            echo "::warning::GPG_PRIVATE_KEY not set; rpm packages are unsigned"
+          fi
+          if [ -n "$APK_PRIVATE_KEY" ]; then
+            printf '%s\n' "$APK_PRIVATE_KEY" > "$RUNNER_TEMP/ariadeck.rsa"
+            export APK_KEY_FILE="$RUNNER_TEMP/ariadeck.rsa"
+          else
+            echo "::warning::APK_PRIVATE_KEY not set; apk packages are unsigned"
+          fi
+          umask 022
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then export VERSION="${GITHUB_REF_NAME#v}"; fi
+          sh scripts/build-packages.sh packages
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages
+          path: packages/*
+          if-no-files-found: error
+
+  release:
+    needs: [test, build, packages]
+    # A release is skipped once its tag exists, so never publish one without packages.
+    if: ${{ always() && needs.test.result == 'success' && needs.packages.result == 'success' && github.event_name != 'pull_request' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -154,6 +206,7 @@ jobs:
           mkdir -p out
           for dir in artifacts/*/; do
             name=$(basename "$dir")
+            if [ "$name" = packages ]; then cp "$dir"* out/; continue; fi
             chmod +x "$dir"/*
             tar -C "$dir" -czf "out/ariadeck-${TAG}-${name}.tar.gz" .
           done
@@ -169,6 +222,68 @@ jobs:
           target_commitish: ${{ github.sha }}
           files: out/*
           generate_release_notes: true
+
+  # Signed apt / dnf / zypper / pacman / apk repositories on GitHub Pages.
+  repo:
+    needs: [test, release]
+    if: ${{ always() && needs.test.result == 'success' && github.event_name != 'pull_request' && (needs.release.outputs.released == 'true' || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    env:
+      GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+      APK_PRIVATE_KEY: ${{ secrets.APK_PRIVATE_KEY }}
+    steps:
+      - id: keys
+        run: |
+          if [ -n "$GPG_PRIVATE_KEY" ] && [ -n "$APK_PRIVATE_KEY" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Signing secrets missing; repository not published (see docs/PACKAGING.md)"
+          fi
+      - if: steps.keys.outputs.ready == 'true'
+        uses: actions/checkout@v7
+      - if: steps.keys.outputs.ready == 'true'
+        run: sudo apt-get update && sudo apt-get install -y apt-utils createrepo-c pacman-package-manager libarchive-tools zstd
+      - if: steps.keys.outputs.ready == 'true'
+        id: pages
+        uses: actions/configure-pages@v6
+      - name: Collect packages of the last three releases
+        if: steps.keys.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p repo-in
+          for tag in $(gh release list --limit 3 --exclude-drafts --exclude-pre-releases --json tagName -q '.[].tagName'); do
+            gh release download "$tag" -D repo-in --skip-existing -p '*.deb' -p '*.rpm' -p '*.apk' -p '*.pkg.tar.zst' || echo "no packages in $tag"
+          done
+          ls repo-in/*.deb
+      - name: Build and sign repositories
+        if: steps.keys.outputs.ready == 'true'
+        env:
+          REPO_URL: ${{ steps.pages.outputs.base_url }}
+        run: |
+          umask 077
+          printf '%s\n' "$GPG_PRIVATE_KEY" > "$RUNNER_TEMP/gpg.asc"
+          printf '%s\n' "$APK_PRIVATE_KEY" > "$RUNNER_TEMP/ariadeck.rsa"
+          umask 022
+          GPG_KEY_FILE="$RUNNER_TEMP/gpg.asc" APK_KEY_FILE="$RUNNER_TEMP/ariadeck.rsa" sh scripts/build-repo.sh repo-in site
+      - if: steps.keys.outputs.ready == 'true'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+          include-hidden-files: true
+      - if: steps.keys.outputs.ready == 'true'
+        id: deploy
+        uses: actions/deploy-pages@v5
 
   docker:
     needs: [test, build, release]

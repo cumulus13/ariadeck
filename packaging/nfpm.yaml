@@ -1,0 +1,27 @@
+# Template: scripts/build-packages.sh fills in the @...@ values.
+name: ariadeck
+arch: "@ARCH@"
+platform: linux
+version: "@VERSION@"
+release: "1"
+section: net
+priority: optional
+maintainer: Hadi Cahyadi <cumulus13@gmail.com>
+description: Web dashboard and terminal client for aria2c, backed by PostgreSQL.
+homepage: https://github.com/cumulus13/ariadeck
+license: MIT
+depends: [aria2, ca-certificates]
+
+contents:
+  - { src: "@BIN@/ariadeck", dst: /usr/bin/ariadeck, file_info: { mode: 0755 } }
+  - { src: "@BIN@/ariadeck-cli", dst: /usr/bin/ariadeck-cli, file_info: { mode: 0755 } }
+  - { src: packaging/ariadeck.env, dst: /etc/ariadeck/ariadeck.env, type: "config|noreplace", file_info: { mode: 0640 } }
+  - { src: LICENSE, dst: /usr/share/licenses/ariadeck/LICENSE }
+  - { src: packaging/ariadeck.service, dst: /usr/lib/systemd/system/ariadeck.service, packager: deb }
+  - { src: packaging/ariadeck.service, dst: /usr/lib/systemd/system/ariadeck.service, packager: rpm }
+  - { src: packaging/ariadeck.service, dst: /usr/lib/systemd/system/ariadeck.service, packager: archlinux }
+  - { src: packaging/ariadeck.openrc, dst: /etc/init.d/ariadeck, packager: apk, file_info: { mode: 0755 } }
+
+scripts:
+  postinstall: packaging/scripts/postinstall.sh
+  preremove: packaging/scripts/preremove.sh

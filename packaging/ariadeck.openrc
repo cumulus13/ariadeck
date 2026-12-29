@@ -1,0 +1,21 @@
+#!/sbin/openrc-run
+description="AriaDeck web dashboard for aria2c"
+command="/usr/bin/ariadeck"
+command_user="ariadeck:ariadeck"
+directory="/var/lib/ariadeck"
+supervisor="supervise-daemon"
+output_log="/var/log/ariadeck.log"
+error_log="/var/log/ariadeck.log"
+
+depend() {
+	need net
+	after postgresql
+}
+
+start_pre() {
+	set -a
+	. /etc/ariadeck/ariadeck.env
+	set +a
+	checkpath -d -o ariadeck:ariadeck -m 0750 /var/lib/ariadeck
+	checkpath -f -o ariadeck:ariadeck -m 0640 /var/log/ariadeck.log
+}

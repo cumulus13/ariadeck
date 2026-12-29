@@ -18,6 +18,12 @@ Self-hosted web dashboard for [aria2](https://aria2.github.io/), written in Rust
 - Managed mode: AriaDeck runs aria2c, so startup-only options work too
 - Argon2 login, light and dark theme, single static binary with the UI embedded
 
+## Install on Linux
+```sh
+curl -fsSL https://cumulus13.github.io/ariadeck/install.sh | sudo sh
+```
+Available after the first release, see [docs/PACKAGING.md](docs/PACKAGING.md).
+
 ## Quick start (no Docker)
 Requires PostgreSQL 14+ and aria2 1.36+.
 
