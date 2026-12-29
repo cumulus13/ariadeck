@@ -1,6 +1,9 @@
 # Changelog
 
-## 0.1.7
+## 0.1.10
+- `ariadeck-cli`: subcommands and a full-screen interactive mode with speed graphs.
+
+## 0.1.9
 - Speed graph in every download details popup; stray "undefined" text removed.
 
 ## 0.1.6

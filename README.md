@@ -52,6 +52,17 @@ ariadeck.exe
 
 Set `ARIA2_CONF` to import an existing `aria2.conf` once. Set `dir` on the aria2 options page.
 
+## Terminal client
+`ariadeck-cli` talks to the same API as the web UI.
+
+```sh
+ariadeck-cli login admin          # once; --url http://host:8210 for a remote server
+ariadeck-cli                      # interactive mode, press ? for keys
+ariadeck-cli add "https://example.com/file.iso" --limit 2M
+```
+
+See [docs/CLI.md](docs/CLI.md).
+
 ## Documentation
 [Installation](docs/INSTALL.md) · [Configuration](docs/CONFIGURATION.md) · [API](docs/API.md) ·
 [Architecture](docs/ARCHITECTURE.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)

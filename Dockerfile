@@ -4,7 +4,7 @@ FROM alpine:3.23
 ARG TARGETARCH
 RUN apk add --no-cache aria2 ca-certificates tzdata && adduser -D -u 1000 ariadeck \
  && mkdir -p /data /downloads && chown ariadeck:ariadeck /data /downloads
-COPY --chmod=0755 dist/${TARGETARCH}/ariadeck /usr/local/bin/ariadeck
+COPY --chmod=0755 dist/${TARGETARCH}/ariadeck dist/${TARGETARCH}/ariadeck-cli /usr/local/bin/
 USER ariadeck
 ENV ARIADECK_BIND=0.0.0.0:8210 ARIA2_MANAGED=true ARIADECK_DATA=/data
 WORKDIR /downloads

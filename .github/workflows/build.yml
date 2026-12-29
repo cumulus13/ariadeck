@@ -18,7 +18,7 @@ on:
       - 'SECURITY.md'
       - 'LICENSE'
   workflow_dispatch:
-    
+
 permissions:
   contents: read
 
@@ -66,6 +66,13 @@ jobs:
           python3 tests/e2e_managed.py target/debug/ariadeck
         env:
           DATABASE_URL: postgres://postgres:ci@127.0.0.1:5432/managed
+      - run: |
+          PGPASSWORD=ci createdb -h 127.0.0.1 -U postgres cli
+          sed -i 's/\r$//' tests/e2e_cli.py
+          chmod +x tests/e2e_cli.py
+          python3 tests/e2e_cli.py target/debug/ariadeck target/debug/ariadeck-cli
+        env:
+          DATABASE_URL: postgres://postgres:ci@127.0.0.1:5432/cli
 
   build:
     needs: test
@@ -99,7 +106,9 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.name }}
-          path: target/${{ matrix.target }}/release/ariadeck${{ matrix.ext }}
+          path: |
+            target/${{ matrix.target }}/release/ariadeck${{ matrix.ext }}
+            target/${{ matrix.target }}/release/ariadeck-cli${{ matrix.ext }}
           if-no-files-found: error
 
   release:
@@ -177,7 +186,7 @@ jobs:
         with:
           name: linux-arm64
           path: dist/arm64
-      - run: chmod +x dist/amd64/ariadeck dist/arm64/ariadeck
+      - run: chmod +x dist/amd64/* dist/arm64/*
       - id: tags
         env:
           RELEASE_RESULT: ${{ needs.release.result }}

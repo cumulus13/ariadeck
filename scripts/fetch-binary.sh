@@ -8,4 +8,4 @@ RUN=$(gh run list -R "$REPO" -w build.yml -b master -s success -L 1 --json datab
 [ -n "$RUN" ] || { echo "no successful run found" >&2; exit 1; }
 mkdir -p "dist/$ARCH"
 gh run download "$RUN" -R "$REPO" -n "linux-$ARCH" -D "dist/$ARCH"
-chmod +x "dist/$ARCH/ariadeck"
+chmod +x "dist/$ARCH/ariadeck" "dist/$ARCH/ariadeck-cli"

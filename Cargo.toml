@@ -1,6 +1,6 @@
 [package]
 name = "ariadeck"
-version = "0.1.9"
+version = "0.1.10"
 edition = "2021"
 rust-version = "1.91"
 description = "Self-hosted web dashboard for aria2c: queue, speed graphs, history, scheduling and notifications, backed by PostgreSQL"
@@ -8,6 +8,7 @@ authors = ["Hadi Cahyadi <cumulus13@gmail.com>"]
 license = "MIT"
 repository = "https://github.com/cumulus13/ariadeck"
 readme = "README.md"
+default-run = "ariadeck"
 keywords = ["aria2", "download-manager", "web-ui", "axum", "dashboard"]
 categories = ["web-programming::http-server", "command-line-utilities"]
 exclude = [".github/", "dist/"]
@@ -17,6 +18,9 @@ anyhow = "1"
 argon2 = "0.5"
 axum = "0.8"
 base64 = "0.22"
+clap = { version = "4", features = ["derive", "env"] }
+crossterm = "0.28"
+ratatui = "0.29"
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
 futures-util = "0.3"
