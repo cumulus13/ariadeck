@@ -68,6 +68,7 @@ jobs:
           DATABASE_URL: postgres://postgres:ci@127.0.0.1:5432/managed
       - run: |
           PGPASSWORD=ci createdb -h 127.0.0.1 -U postgres cli
+          python3 -m pip install --break-system-packages pyte
           sed -i 's/\r$//' tests/e2e_cli.py
           chmod +x tests/e2e_cli.py
           python3 tests/e2e_cli.py target/debug/ariadeck target/debug/ariadeck-cli
