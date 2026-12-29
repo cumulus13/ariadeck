@@ -22,6 +22,7 @@ pub fn router(app: App) -> Router {
         .route("/events", get(events))
         .route("/downloads", post(add))
         .route("/downloads/{gid}", get(detail).delete(remove))
+        .route("/downloads/{gid}/speed", get(download_speed))
         .route("/downloads/{gid}/{action}", post(action))
         .route("/actions/{action}", post(bulk))
         .route("/speed", get(speed))
@@ -169,6 +170,17 @@ async fn speed(State(app): State<App>, Query(r): Query<Range>) -> ApiResult<Json
          FROM speed_samples WHERE at > now() - make_interval(mins => $1)
          GROUP BY 1 ORDER BY 1")
         .bind(minutes).bind(bucket).fetch_all(&app.db).await?))
+}
+
+/// The whole recorded life of one download, averaged down to about 300 points.
+async fn download_speed(State(app): State<App>, Path(gid): Path<String>) -> ApiResult<Json<Vec<Sample>>> {
+    Ok(Json(sqlx::query_as(
+        "WITH span AS (SELECT greatest(2, ceil(extract(epoch FROM max(at) - min(at)) / 300))::float8 AS step
+                       FROM download_samples WHERE gid = $1)
+         SELECT (floor(extract(epoch FROM at) / step) * step)::bigint AS t,
+                avg(down)::bigint AS down, avg(up)::bigint AS up
+         FROM download_samples, span WHERE gid = $1 GROUP BY 1 ORDER BY 1")
+        .bind(gid).fetch_all(&app.db).await?))
 }
 
 #[derive(Deserialize)]

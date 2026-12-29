@@ -54,4 +54,6 @@ wait_for "grep -q '\"event\":\"complete\"' $TMP/hooks" "webhook notified"
 api POST /schedules -d '{"name":"t","uris":["http://127.0.0.1:18211/one.bin"],"run_at":"2000-01-01T00:00:00Z"}' >/dev/null || fail schedule
 wait_for "api GET /schedules | grep -q '\"enabled\":false'" "schedule fired"
 wait_for "api GET '/speed?minutes=5' | grep -q '\"down\"'" "speed samples stored"
+GID=$(api GET /history | grep -o '"gid":"[0-9a-f]*"' | tail -1 | cut -d'"' -f4)
+wait_for "api GET /downloads/$GID/speed | grep -q '\"down\"'" "per-download speed stored"
 echo "ALL PASSED"

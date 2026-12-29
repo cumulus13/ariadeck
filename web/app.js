@@ -43,6 +43,10 @@ function toast(message, kind = '') {
 const run = async (fn, done) => { try { const r = await fn(); if (done) toast(done); return r; } catch (e) { toast(e.message, 'error'); } };
 const button = (label, onclick, cls = '') => h('button', { type: 'button', className: cls, onclick }, label);
 
+/* The only way content is put into the page: drops false/null/undefined, which
+   replaceChildren would otherwise print as words. */
+const put = (el, ...kids) => el.replaceChildren(...kids.flat().filter((c) => c != null && c !== false && c !== ''));
+
 /* Speed graph */
 function draw(canvas, points, hover) {
   const dpr = devicePixelRatio || 1, W = canvas.clientWidth, H = canvas.clientHeight;
@@ -84,7 +88,7 @@ function downloadsView() {
   const filterPick = h('select', { 'aria-label': 'Filter', onchange: (e) => { filter = e.target.value; renderList(); } },
     ['all', 'active', 'waiting', 'paused', 'complete', 'error'].map((v) => h('option', { value: v, selected: v === filter }, v)));
   const act = (a) => run(() => api(`/actions/${a}`, 'POST'));
-  main.replaceChildren(
+  put(main, 
     h('section', { className: 'recorder' },
       h('div', { className: 'readout' }, h('span', { className: 'down' }, '↓ ', h('b', { id: 'sdown' }, '0 B/s')), h('span', { className: 'up' }, '↑ ', h('b', { id: 'sup' }, '0 B/s')), h('span', { className: 'meta grow', id: 'counts' }), pick),
       canvas),
@@ -92,7 +96,7 @@ function downloadsView() {
     h('div', { id: 'list' }));
   update();
 }
-function graph() { const c = $('.graph'); if (c) draw(c, range ? history_ : live, hover); }
+function graph() { const c = $('main .graph'); if (c) draw(c, range ? history_ : live, hover); }
 
 function makeRow(d) {
   const r = { name: h('div', { className: 'name' }), meta: h('div', { className: 'meta' }), bar: h('progress', { max: 1 }), spark: h('canvas', { className: 'spark' }), btns: h('div', { className: 'btns' }) };
@@ -101,7 +105,7 @@ function makeRow(d) {
 }
 function fillButtons(r, d) {
   const id = d.gid, act = (a) => () => run(() => api(`/downloads/${id}/${a}`, 'POST'));
-  r.btns.replaceChildren(...[
+  put(r.btns, [
     ['active', 'waiting'].includes(d.status) && button('Pause', act('pause')),
     d.status === 'paused' && button('Resume', act('resume')),
     ['waiting', 'paused'].includes(d.status) && button('Move up', act('up')),
@@ -114,7 +118,7 @@ function renderList() {
   const list = $('#list');
   if (!list) return;
   const items = snap.items.filter((d) => filter === 'all' || d.status === filter);
-  if (!items.length) { rows.clear(); list.replaceChildren(h('div', { className: 'empty' }, filter === 'all' ? 'The queue is empty. Add a link, magnet, torrent or metalink to start.' : `No ${filter} downloads.`)); return; }
+  if (!items.length) { rows.clear(); put(list, h('div', { className: 'empty' }, filter === 'all' ? 'The queue is empty. Add a link, magnet, torrent or metalink to start.' : `No ${filter} downloads.`)); return; }
   list.querySelector('.empty')?.remove();
   const seen = new Set();
   items.forEach((d, i) => {
@@ -153,20 +157,76 @@ function onSnapshot(s) {
     a.push({ down: +d.downloadSpeed, up: +d.uploadSpeed }); a.shift(); sparks.set(d.gid, a);
   }
   update();
+  updateDetail();
 }
 
 function openDialog(title, ...body) {
-  dialog.replaceChildren(h('h2', {}, title), ...body, h('div', { className: 'bar' }, button('Close', () => dialog.close())));
-  dialog.showModal();
+  closeDetail();
+  put(dialog, h('h2', {}, title), body, h('div', { className: 'bar' }, button('Close', () => dialog.close())));
+  if (!dialog.open) dialog.showModal();
 }
-async function detail(gid) {
-  const d = await run(() => api(`/downloads/${gid}`));
-  if (!d) return;
-  openDialog('Download details',
-    h('p', { className: 'meta' }, `GID ${d.gid} — ${d.status} — saved to ${d.dir}`),
+
+/* Details popup: live summary, per-download speed graph and files. */
+let open_ = null;
+function closeDetail() { if (open_) clearInterval(open_.timer); open_ = null; }
+dialog.addEventListener('close', closeDetail);
+
+async function detail(gid, record) {
+  const [live_, points] = await Promise.all([
+    api(`/downloads/${gid}`).catch(() => null), // gone from aria2: fall back to history
+    api(`/downloads/${gid}/speed`).catch((e) => { toast(e.message, 'error'); return []; }),
+  ]);
+  if (!live_ && !record) return toast('aria2 no longer knows this download', 'error');
+  const summary = h('p', {}), stats = h('p', { className: 'meta' }), bar = h('progress', { max: 1 }), files = h('div', { className: 'scroll' });
+  const canvas = h('canvas', { className: 'dgraph', 'aria-label': 'Download speed graph' });
+  const empty = h('p', { className: 'meta' }, 'No speed was recorded for this download. Samples are taken while it is active.');
+  const state = { gid, points, canvas, empty, hover: null };
+  state.fill = (d) => {
+    const total = +(d.totalLength ?? d.total) || 0, done = +(d.completedLength ?? d.completed) || 0, speed = +d.downloadSpeed || 0;
+    bar.value = total ? done / total : 0;
+    summary.textContent = [d.status, total ? `${(done / total * 100).toFixed(1)}%: ${size(done)} of ${size(total)}` : size(done),
+      d.status === 'active' && `↓ ${rate(speed)}`, d.status === 'active' && `↑ ${rate(d.uploadSpeed)}`,
+      d.status === 'active' && speed && total && `${eta((total - done) / speed)} left`].filter(Boolean).join(',  ');
+    const peak = Math.max(0, ...state.points.map((p) => p.down));
+    const moving = state.points.filter((p) => p.down > 0);
+    stats.textContent = moving.length ? `Peak ${rate(peak)}, average ${rate(moving.reduce((a, p) => a + p.down, 0) / moving.length)}` : '';
+  };
+  state.redraw = () => {
+    empty.hidden = state.points.length > 0;
+    canvas.hidden = !state.points.length;
+    if (state.points.length) draw(canvas, state.points, state.hover);
+  };
+  canvas.onpointermove = (e) => { state.hover = e.offsetX; state.redraw(); };
+  canvas.onpointerleave = () => { state.hover = null; state.redraw(); };
+  const showFiles = (d) => put(files, h('table', {}, h('tr', {}, h('th', {}, 'File'), h('th', {}, 'Done')),
+    (d.files || []).slice(0, 500).map((f) => h('tr', {}, h('td', {}, f.path || f.uris?.[0]?.uri || '(name not known yet)'), h('td', {}, `${size(f.completedLength)} of ${size(f.length)}`)))));
+  const d = live_ || record;
+  openDialog(record?.name || snap.items.find((i) => i.gid === gid)?.name || 'Download details',
+    summary, bar, canvas, empty, stats,
+    h('p', { className: 'meta' }, [`GID ${gid}`, d.dir && `saved to ${d.dir}`].filter(Boolean).join(', ')),
     d.infoHash && h('p', { className: 'meta' }, `Info hash ${d.infoHash}, ${d.numSeeders || 0} seeders`),
-    h('div', { className: 'scroll' }, h('table', {}, h('tr', {}, h('th', {}, 'File'), h('th', {}, 'Done')),
-      d.files.slice(0, 500).map((f) => h('tr', {}, h('td', {}, f.path || f.uris[0]?.uri || ''), h('td', {}, `${size(f.completedLength)} / ${size(f.length)}`))))));
+    d.errorMessage || d.error ? h('p', { className: 'bad' }, d.errorMessage || d.error) : null,
+    live_ ? files : h('p', { className: 'meta' }, (record.uris || []).join(' ')));
+  open_ = state;
+  state.fill(d);
+  if (live_) {
+    showFiles(live_);
+    state.timer = setInterval(async () => {
+      const fresh = await api(`/downloads/${gid}`).catch(() => null);
+      if (fresh && open_ === state) showFiles(fresh);
+    }, 3000);
+  }
+  state.redraw();
+}
+function updateDetail() {
+  const d = open_ && snap.items.find((i) => i.gid === open_.gid);
+  if (!d) return;
+  if (d.status === 'active') {
+    open_.points.push({ t: Math.floor(Date.now() / 1000), down: +d.downloadSpeed, up: +d.uploadSpeed });
+    if (open_.points.length > 600) open_.points.shift();
+  }
+  open_.fill(d);
+  open_.redraw();
 }
 const lines = (s) => s.split('\n').map((x) => x.trim()).filter(Boolean);
 function addDialog() {
@@ -200,12 +260,12 @@ async function historyView() {
   const out = h('div');
   const load = async () => {
     const list = await run(() => api(`/history?page=${page}&q=${encodeURIComponent(q)}`)) || [];
-    out.replaceChildren(table(['Name', 'Status', 'Size', 'Finished', ''], list.map((d) => h('tr', {},
+    put(out, table(['Name', 'Status', 'Size', 'Finished', ''], list.map((d) => h('tr', {},
       h('td', { title: d.uris.join('\n') }, d.name, d.error && h('div', { className: 'bad' }, d.error)), h('td', {}, d.status), h('td', {}, size(d.total)), h('td', {}, when(d.finished_at)),
-      h('td', {}, d.uris.length > 0 && button('Download again', () => run(() => api('/downloads', 'POST', { uris: [d.uris[0]], options: d.dir ? { dir: d.dir } : {} }), 'Added to queue'))))), 'No history here yet.'),
+      h('td', {}, button('Details', () => detail(d.gid, d)), d.uris.length > 0 && button('Download again', () => run(() => api('/downloads', 'POST', { uris: [d.uris[0]], options: d.dir ? { dir: d.dir } : {} }), 'Added to queue'))))), 'No history here yet.'),
       h('div', { className: 'bar' }, page > 0 && button('Newer', () => { page--; load(); }), list.length === 50 && button('Older', () => { page++; load(); })));
   };
-  main.replaceChildren(h('div', { className: 'bar' },
+  put(main, h('div', { className: 'bar' },
     h('input', { className: 'grow', type: 'search', placeholder: 'Search by name', oninput: (e) => { q = e.target.value; page = 0; load(); } }),
     button('Clear history', () => confirm('Delete all finished entries from history?') && run(() => api('/history', 'DELETE'), 'History cleared').then(load))), out);
   load();
@@ -218,7 +278,7 @@ async function scheduleView() {
   const out = h('div');
   const load = async () => {
     const list = await run(() => api('/schedules')) || [];
-    out.replaceChildren(table(['Name', 'Next run', 'Last run', ''], list.map((s) => h('tr', {},
+    put(out, table(['Name', 'Next run', 'Last run', ''], list.map((s) => h('tr', {},
       h('td', { title: s.uris.join('\n') }, s.name, s.last_error && h('div', { className: 'bad' }, s.last_error)),
       h('td', {}, s.enabled ? when(s.run_at) : 'done'), h('td', {}, when(s.last_run)),
       h('td', {}, button('Delete', () => run(() => api(`/schedules/${s.id}`, 'DELETE')).then(load))))), 'Nothing scheduled. Weekly bandwidth windows are under Settings.'));
@@ -227,7 +287,7 @@ async function scheduleView() {
     if (!at.value) return toast('Choose a start time', 'error');
     if (await run(() => api('/schedules', 'POST', { name: name.value, uris: lines(uris.value), run_at: new Date(at.value).toISOString(), repeat_secs: repeat.value ? +repeat.value : null }), 'Scheduled')) { uris.value = ''; load(); }
   };
-  main.replaceChildren(h('fieldset', {}, h('legend', {}, 'Schedule a download'), h('label', {}, 'Name', name), h('label', {}, 'Start at', at), h('label', {}, 'Repeat', repeat),
+  put(main, h('fieldset', {}, h('legend', {}, 'Schedule a download'), h('label', {}, 'Name', name), h('label', {}, 'Start at', at), h('label', {}, 'Repeat', repeat),
     h('label', { className: 'wide' }, 'Links, one per line', uris), h('div', {}, button('Schedule', save, 'primary'))), out);
   load();
 }
@@ -248,7 +308,7 @@ async function settingsView() {
   const test = (ch) => h('div', {}, button('Send test', () => run(() => api(`/notifications/test/${ch}`, 'POST', s), 'Test sent. Press Save settings to keep these values.')));
   const windows = h('div', { className: 'wide' });
   const days = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
-  const drawWindows = () => windows.replaceChildren(...s.windows.map((w, i) => h('div', { className: 'bar' },
+  const drawWindows = () => put(windows, s.windows.map((w, i) => h('div', { className: 'bar' },
     field(w, 'name', 'Name'), field(w, 'start', 'From', 'time'), field(w, 'end', 'To', 'time'),
     h('label', {}, 'Action', h('select', { onchange: (e) => { w.action = e.target.value; } }, ['pause', 'limit'].map((a) => h('option', { selected: a === w.action }, a)))),
     field(w, 'limit', 'Limit (e.g. 500K)'),
@@ -261,8 +321,8 @@ async function settingsView() {
     if (r) toast(r.warning ? r.warning : 'Settings saved and applied', r.warning ? 'error' : '');
   };
   const pw = { current: '', new: '' }, log = h('div');
-  run(() => api('/notifications')).then((list) => log.replaceChildren(table(['Time', 'Channel', 'Event', 'Result'], (list || []).map((n) => h('tr', {}, h('td', {}, when(n.at)), h('td', {}, n.channel), h('td', { title: n.message }, n.event), h('td', { className: n.ok ? '' : 'bad' }, n.ok ? 'sent' : n.error))), 'No notifications sent yet.')));
-  main.replaceChildren(
+  run(() => api('/notifications')).then((list) => put(log, table(['Time', 'Channel', 'Event', 'Result'], (list || []).map((n) => h('tr', {}, h('td', {}, when(n.at)), h('td', {}, n.channel), h('td', { title: n.message }, n.event), h('td', { className: n.ok ? '' : 'bad' }, n.ok ? 'sent' : n.error))), 'No notifications sent yet.')));
+  put(main, 
     group('aria2 connection', field(s, 'rpc_url', 'RPC URL'), field(s, 'rpc_secret', 'RPC secret', 'password'),
       h('div', { className: 'wide meta' }, 'Every aria2c option has its own field on the ', h('a', { href: '#aria2' }, 'aria2 options'), ' page.')),
     group('General', field(s, 'timezone', 'Timezone'), field(s, 'poll_ms', 'Refresh interval (ms)', 'number'), field(s, 'retention_days', 'Keep speed history (days)', 'number')),
@@ -316,7 +376,7 @@ async function aria2View() {
     const r = await run(() => { savedAt = Date.now(); return api('/aria2/options', 'PUT', { options: values }); });
     if (r) { toast(r.warning || 'aria2 options applied', r.warning ? 'error' : ''); if (view === 'aria2') aria2View(); }
   };
-  main.replaceChildren(
+  put(main, 
     h('div', { className: 'bar savebar top' }, h('input', { className: 'grow', type: 'search', placeholder: `Search ${data.options.length} options`, oninput: (e) => filterBy(e.target.value.toLowerCase()) }), button('Save and apply', save, 'primary')),
     h('p', { className: 'meta' }, data.managed ? 'AriaDeck runs aria2c: every option can be applied here.' : 'External aria2: only instant options can be applied. Set ARIA2_MANAGED=true to apply all of them.'),
     ...groups);
@@ -347,7 +407,7 @@ function showLogin() {
   $('#nav').hidden = $('#logout').hidden = true; $('#conn').textContent = '';
   const user = h('input', { autocomplete: 'username', required: true }), pass = h('input', { type: 'password', autocomplete: 'current-password', required: true });
   const error = h('p', { className: 'bad', role: 'alert' });
-  main.replaceChildren(h('form', { className: 'login', onsubmit: async (e) => {
+  put(main, h('form', { className: 'login', onsubmit: async (e) => {
     e.preventDefault();
     try { await api('/login', 'POST', { username: user.value, password: pass.value }); connect(); } catch (x) { error.textContent = x.message; }
   } }, h('h2', {}, 'Sign in to AriaDeck'), h('label', {}, 'Username', user), h('label', {}, 'Password', pass), h('button', { className: 'primary' }, 'Sign in'), error));
@@ -361,5 +421,5 @@ $('#theme').onclick = () => {
 };
 $('#logout').onclick = () => run(() => api('/logout', 'POST')).then(showLogin);
 addEventListener('hashchange', route);
-addEventListener('resize', graph);
+addEventListener('resize', () => { graph(); open_?.redraw(); });
 api('/settings').then(connect).catch(showLogin);

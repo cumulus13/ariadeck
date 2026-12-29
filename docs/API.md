@@ -10,6 +10,7 @@ Errors are `{"error": "..."}`.
 | GET /events | server-sent events: `snapshot`, `toast`, `settings` |
 | POST /downloads `{uris[],options{}}` or `{torrent}` / `{metalink}` (base64) | add |
 | GET, DELETE /downloads/{gid} | details, remove |
+| GET /downloads/{gid}/speed | recorded speed of one download |
 | POST /downloads/{gid}/{pause,resume,up,down,top} | control |
 | POST /actions/{pause-all,resume-all,purge} | bulk |
 | GET /speed?minutes=60 | averaged samples (max 10080) |

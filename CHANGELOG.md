@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.1.7
+- Speed graph in every download details popup; stray "undefined" text removed.
+
 ## 0.1.6
 - Every aria2c option as its own input; managed aria2 mode with restart and rollback.
 - "Send test" uses the form values; clear errors for empty fields; secrets no longer autofilled by browsers.

@@ -63,3 +63,6 @@ dialog::backdrop{background:rgb(0 0 0/.5)}
 .opt{min-width:0;display:flex;flex-direction:column;gap:.15rem}
 .opt input,.opt select{width:100%}
 .opt summary{cursor:pointer;font-size:.85rem;color:var(--mute)}
+.dgraph{display:block;width:100%;height:180px;touch-action:none}
+dialog h2{margin-top:0;overflow-wrap:anywhere}
+dialog p{overflow-wrap:anywhere}

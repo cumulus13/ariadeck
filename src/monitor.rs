@@ -138,6 +138,13 @@ pub async fn run(app: App) {
                         .bind(num(&snap["stat"]["downloadSpeed"])).bind(num(&snap["stat"]["uploadSpeed"]))
                         .execute(&app.db).await;
                 }
+                // Every tick, so that even a download lasting a second or two gets a graph.
+                for d in snap["items"].as_array().into_iter().flatten().filter(|d| d["status"] == "active") {
+                    if let Err(e) = sqlx::query("INSERT INTO download_samples (gid, down, up) VALUES ($1,$2,$3)")
+                        .bind(d["gid"].as_str().unwrap_or_default())
+                        .bind(num(&d["downloadSpeed"])).bind(num(&d["uploadSpeed"]))
+                        .execute(&app.db).await { tracing::warn!("recording speed: {e}"); }
+                }
                 let _ = app.events.send(snap);
             }
             Err(e) => {
@@ -152,6 +159,8 @@ pub async fn run(app: App) {
         if last_prune.is_none_or(|t| t.elapsed() > Duration::from_secs(3600)) {
             last_prune = Some(Instant::now());
             let _ = sqlx::query("DELETE FROM speed_samples WHERE at < now() - make_interval(days => $1)")
+                .bind(cfg.retention_days).execute(&app.db).await;
+            let _ = sqlx::query("DELETE FROM download_samples WHERE at < now() - make_interval(days => $1)")
                 .bind(cfg.retention_days).execute(&app.db).await;
             let _ = sqlx::query("DELETE FROM sessions WHERE expires_at < now()").execute(&app.db).await;
             let _ = sqlx::query("DELETE FROM notification_log WHERE at < now() - interval '30 days'").execute(&app.db).await;
