@@ -1,6 +1,5 @@
 /target
 /dist
-.env
 
 # Ignore Sublime Text project files
 *.sublime-project
@@ -17,7 +16,6 @@ gitignore_backup/
 *egg-info*/
 *.exe
 *.tmp
-*.env
 config.toml
 config.yaml
 config.json
