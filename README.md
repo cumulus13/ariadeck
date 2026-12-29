@@ -2,6 +2,12 @@
 
 Self-hosted web dashboard for [aria2](https://aria2.github.io/), written in Rust (Axum) with PostgreSQL.
 
+<p align="center">
+  <a href="https://raw.githubusercontent.com/licface15/images/refs/heads/main/ariadeck/demo.png" target="_blank">
+    <img src="https://raw.githubusercontent.com/licface15/images/refs/heads/main/ariadeck/demo.png" width="100%" alt="Screenshot">
+  </a>
+</p>
+
 ## Features
 - Download queue (default: one at a time), reorder, pause, resume, remove; torrent and metalink upload
 - Live speed graph, 1 h / 24 h / 7 d history, per-download sparklines
