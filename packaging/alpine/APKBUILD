@@ -1,0 +1,36 @@
+# Maintainer: Hadi Cahyadi <cumulus13@gmail.com>
+pkgname=ariadeck
+pkgver=@VERSION@
+pkgrel=0
+pkgdesc="Web dashboard and terminal client for aria2c"
+url="https://github.com/cumulus13/ariadeck"
+arch="x86_64 aarch64"
+license="MIT"
+depends="aria2"
+makedepends="cargo cargo-auditable"
+pkgusers="ariadeck"
+pkggroups="ariadeck"
+install="$pkgname.pre-install"
+source="$pkgname-$pkgver.tar.gz::https://github.com/cumulus13/ariadeck/archive/refs/tags/v$pkgver.tar.gz"
+
+prepare() {
+	default_prepare
+	cargo fetch --target="$CTARGET" --locked
+}
+
+build() {
+	cargo auditable build --release --frozen
+}
+
+check() {
+	cargo test --frozen
+}
+
+package() {
+	install -Dm755 target/release/ariadeck target/release/ariadeck-cli -t "$pkgdir"/usr/bin/
+	install -Dm755 packaging/ariadeck.openrc "$pkgdir"/etc/init.d/ariadeck
+	install -Dm640 -g ariadeck packaging/ariadeck.env "$pkgdir"/etc/ariadeck/ariadeck.env
+}
+
+sha512sums="
+"

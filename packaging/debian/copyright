@@ -1,0 +1,7 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: ariadeck
+
+Files: *
+Copyright: 2026 Hadi Cahyadi <cumulus13@gmail.com>
+License: Expat
+ See the LICENSE file. Vendored crates under vendor/ keep their own licenses.

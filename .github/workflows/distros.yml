@@ -1,0 +1,81 @@
+name: distros
+# Sends each new release to COPR, the Ubuntu PPA and Alpine aports.
+# A target runs only when its secret and variable exist.
+on:
+  workflow_run:
+    workflows: [build]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: write # to mark a release as sent
+
+jobs:
+  send:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event != 'pull_request' }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [copr, ppa, alpine]
+    concurrency:
+      group: distros-${{ matrix.target }}
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      COPR_CONFIG: ${{ secrets.COPR_CONFIG }}
+      COPR_PROJECT: ${{ vars.COPR_PROJECT }}
+      PPA: ${{ vars.PPA }}
+      PPA_KEY: ${{ secrets.PPA_GPG_PRIVATE_KEY || secrets.GPG_PRIVATE_KEY }}
+      GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+      ALPINE_FORK: ${{ vars.ALPINE_FORK }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: check
+        run: |
+          case "${{ matrix.target }}" in
+            copr) a=$COPR_CONFIG b=$COPR_PROJECT ;;
+            ppa) a=$PPA_KEY b=$PPA ;;
+            alpine) a=$GITLAB_TOKEN b=$ALPINE_FORK ;;
+          esac
+          if [ -z "$a" ] || [ -z "$b" ]; then echo "::notice::${{ matrix.target }} is not configured"; exit 0; fi
+          tag=$(gh release view --json tagName -q .tagName)
+          if gh release view "$tag" --json assets -q '.assets[].name' | grep -qx "sent-${{ matrix.target }}.txt"; then
+            echo "$tag already sent"; exit 0
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - if: steps.check.outputs.tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.check.outputs.tag }}
+          path: release
+      # Packaging scripts come from master, the source code from the release tag.
+      - if: steps.check.outputs.tag
+        run: |
+          rm -rf release/packaging/rpm release/packaging/debian release/packaging/alpine
+          cp -r packaging/rpm packaging/debian packaging/alpine release/packaging/
+          cp scripts/make-source.sh scripts/publish-*.sh release/scripts/
+          echo "VERSION=$(echo '${{ steps.check.outputs.tag }}' | sed 's/^v//')" >> "$GITHUB_ENV"
+      - if: steps.check.outputs.tag && matrix.target != 'alpine'
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      - if: steps.check.outputs.tag && matrix.target == 'copr'
+        run: |
+          sudo apt-get update && sudo apt-get install -y rpm libkrb5-dev
+          pipx install copr-cli
+          mkdir -p ~/.config && (umask 077; printf '%s\n' "$COPR_CONFIG" > ~/.config/copr)
+          sh release/scripts/publish-copr.sh
+
+      - if: steps.check.outputs.tag && matrix.target == 'ppa'
+        run: |
+          sudo apt-get update && sudo apt-get install -y debhelper dpkg-dev dput
+          printf '%s\n' "$PPA_KEY" | gpg --batch --import
+          export KEY_ID=$(gpg --batch --with-colons --list-secret-keys | awk -F: '/^fpr/{print $10; exit}')
+          sh release/scripts/publish-ppa.sh
+
+      - if: steps.check.outputs.tag && matrix.target == 'alpine'
+        run: docker run --rm -v "$PWD/release:/src:ro" -e VERSION -e GITLAB_TOKEN -e ALPINE_FORK alpine:edge sh /src/scripts/publish-alpine.sh
+
+      - if: steps.check.outputs.tag
+        run: |
+          date -u > "sent-${{ matrix.target }}.txt"
+          gh release upload "${{ steps.check.outputs.tag }}" "sent-${{ matrix.target }}.txt"

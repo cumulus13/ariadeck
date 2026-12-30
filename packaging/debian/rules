@@ -1,0 +1,34 @@
+#!/usr/bin/make -f
+export CARGO_HOME = $(CURDIR)/debian/cargo-home
+export RUSTC = /usr/bin/rustc-1.91
+
+%:
+	dh $@
+
+override_dh_auto_clean:
+	rm -rf target debian/cargo-home
+
+# Vendored crates ship *.orig files that are part of their checksums.
+override_dh_clean:
+	dh_clean -X.orig
+
+override_dh_auto_build:
+	mkdir -p $(CARGO_HOME)
+	printf '[source.crates-io]\nreplace-with = "vendored-sources"\n[source.vendored-sources]\ndirectory = "%s"\n' '$(CURDIR)/vendor' > $(CARGO_HOME)/config.toml
+	/usr/bin/cargo-1.91 build --release --locked --offline
+
+override_dh_auto_test:
+
+override_dh_auto_install:
+	install -Dm755 target/release/ariadeck debian/ariadeck/usr/bin/ariadeck
+	install -Dm755 target/release/ariadeck-cli debian/ariadeck/usr/bin/ariadeck-cli
+	install -Dm640 packaging/ariadeck.env debian/ariadeck/etc/ariadeck/ariadeck.env
+	install -Dm644 packaging/ariadeck.service debian/ariadeck/usr/lib/systemd/system/ariadeck.service
+
+override_dh_installsystemd:
+	dh_installsystemd --no-enable --no-start
+
+# Keep the secret-bearing config private.
+override_dh_fixperms:
+	dh_fixperms
+	chmod 0640 debian/ariadeck/etc/ariadeck/ariadeck.env

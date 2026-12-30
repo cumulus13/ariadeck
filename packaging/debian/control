@@ -1,0 +1,13 @@
+Source: ariadeck
+Section: net
+Priority: optional
+Maintainer: Hadi Cahyadi <cumulus13@gmail.com>
+Build-Depends: debhelper-compat (= 13), cargo-1.91, rustc-1.91, gcc
+Standards-Version: 4.6.2
+Homepage: https://github.com/cumulus13/ariadeck
+
+Package: ariadeck
+Architecture: amd64 arm64
+Depends: ${shlibs:Depends}, ${misc:Depends}, aria2, ca-certificates
+Description: web dashboard and terminal client for aria2c
+ Self-hosted web dashboard and terminal client for aria2c, backed by PostgreSQL.
