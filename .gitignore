@@ -21,3 +21,9 @@ config.yaml
 config.json
 config.ini
 target/
+.env
+# Added entries (1 items)
+*.tar.gz
+
+# Added entries (1 items)
+*.patch

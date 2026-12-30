@@ -24,13 +24,43 @@ const rate = (n) => `${size(n)}/s`;
 const eta = (s) => !isFinite(s) ? '' : s > 3600 ? `${Math.floor(s / 3600)}h ${Math.floor(s % 3600 / 60)}m` : s > 60 ? `${Math.floor(s / 60)}m ${Math.floor(s % 60)}s` : `${Math.ceil(s)}s`;
 const when = (t) => t ? new Date(t).toLocaleString() : '';
 
+let server = localStorage.getItem('server') || 'default', serverNames = {};
+const lives = new Map(), snaps = new Map();
+const blank = () => Array.from({ length: 180 }, () => ({ down: 0, up: 0 }));
+
+/* Fill the header dropdown from the settings; hidden while there is only one server. */
+function setServers(s) {
+  const list = [{ id: 'default', name: s.default_name }, ...s.servers];
+  serverNames = Object.fromEntries(list.map((x) => [x.id, x.name]));
+  if (!serverNames[server]) selectServer('default');
+  const pick = $('#server');
+  put(pick, list.map((x) => h('option', { value: x.id, selected: x.id === server }, x.name)));
+  pick.hidden = list.length < 2;
+}
+function selectServer(id) {
+  server = id;
+  localStorage.setItem('server', id);
+  if (dialog.open) dialog.close();
+  sparks.clear(); rows.clear(); history_ = []; range = 0;
+  if (!lives.has(id)) lives.set(id, blank());
+  live = lives.get(id);
+  snap = snaps.get(id) || { items: [], stat: {} };
+  status(snap);
+}
+function status(s) {
+  $('#conn').textContent = s.connected === undefined ? '' : s.connected ? 'aria2 connected' : 'aria2 offline';
+  $('#conn').className = s.connected === false ? 'bad' : '';
+  $('#conn').title = s.error || '';
+}
+
 async function api(path, method = 'GET', body) {
+  path += (path.includes('?') ? '&' : '?') + 'server=' + encodeURIComponent(server);
   const res = await fetch('/api' + path, {
     method, headers: { 'X-AriaDeck': '1', ...(body ? { 'Content-Type': 'application/json' } : {}) },
     body: body ? JSON.stringify(body) : undefined,
   });
   const data = await res.json().catch(() => ({}));
-  if (res.status === 401 && path !== '/login') { showLogin(); }
+  if (res.status === 401 && !path.startsWith('/login')) { showLogin(); }
   if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
   return data;
 }
@@ -75,7 +105,8 @@ function draw(canvas, points, hover) {
   }
 }
 
-const live = Array.from({ length: 180 }, () => ({ down: 0, up: 0 }));
+let live = blank();
+lives.set(server, live);
 const sparks = new Map(), rows = new Map();
 let savedAt = 0, snap = { items: [], stat: {} }, range = 0, history_ = [], hover = null, source = null, view = '', filter = 'all';
 
@@ -147,11 +178,14 @@ function update() {
   graph(); renderList();
 }
 function onSnapshot(s) {
+  const id = s.server || 'default';
+  snaps.set(id, s);
+  if (!lives.has(id)) lives.set(id, blank());
+  lives.get(id).push({ down: +s.stat?.downloadSpeed || 0, up: +s.stat?.uploadSpeed || 0 });
+  lives.get(id).shift();
+  if (id !== server) return;
   snap = s;
-  $('#conn').textContent = s.connected ? 'aria2 connected' : 'aria2 offline';
-  $('#conn').className = s.connected ? '' : 'bad';
-  $('#conn').title = s.error || '';
-  live.push({ down: +s.stat?.downloadSpeed || 0, up: +s.stat?.uploadSpeed || 0 }); live.shift();
+  status(s);
   for (const d of s.items) {
     const a = sparks.get(d.gid) || Array.from({ length: 40 }, () => ({ down: 0, up: 0 }));
     a.push({ down: +d.downloadSpeed, up: +d.uploadSpeed }); a.shift(); sparks.set(d.gid, a);
@@ -228,7 +262,7 @@ function updateDetail() {
   open_.fill(d);
   open_.redraw();
 }
-const lines = (s) => s.split('\n').map((x) => x.trim()).filter(Boolean);
+const lines = (s) => s.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
 function addDialog() {
   const extra = {};
   const uris = h('textarea', { placeholder: 'One link per line: http, https, ftp, sftp or magnet' });
@@ -315,16 +349,24 @@ async function settingsView() {
     days.map((d, n) => h('label', { className: 'check' }, h('input', { type: 'checkbox', checked: w.days.includes(n), onchange: (e) => { w.days = e.target.checked ? [...w.days, n] : w.days.filter((x) => x !== n); } }), d)),
     button('Delete window', () => { s.windows.splice(i, 1); drawWindows(); }))));
   drawWindows();
+  const servers = h('div', { className: 'wide' });
+  const drawServers = () => put(servers, s.servers.map((x, i) => h('div', { className: 'bar' },
+    field(x, 'name', 'Name'), field(x, 'rpc_url', 'RPC URL'), field(x, 'rpc_secret', 'RPC secret', 'password'),
+    button('Remove server', () => { s.servers.splice(i, 1); drawServers(); }))));
+  drawServers();
   const save = async () => {
     savedAt = Date.now();
     const r = await run(() => api('/settings', 'PUT', s));
+    if (r) { const fresh = await run(() => api('/settings')); if (fresh) { setServers(fresh); if (view === 'settings') settingsView(); } }
     if (r) toast(r.warning ? r.warning : 'Settings saved and applied', r.warning ? 'error' : '');
   };
   const pw = { current: '', new: '' }, log = h('div');
   run(() => api('/notifications')).then((list) => put(log, table(['Time', 'Channel', 'Event', 'Result'], (list || []).map((n) => h('tr', {}, h('td', {}, when(n.at)), h('td', {}, n.channel), h('td', { title: n.message }, n.event), h('td', { className: n.ok ? '' : 'bad' }, n.ok ? 'sent' : n.error))), 'No notifications sent yet.')));
   put(main, 
     group('aria2 connection', field(s, 'rpc_url', 'RPC URL'), field(s, 'rpc_secret', 'RPC secret', 'password'),
+      field(s, 'default_name', 'Name of this server'),
       h('div', { className: 'wide meta' }, 'Every aria2c option has its own field on the ', h('a', { href: '#aria2' }, 'aria2 options'), ' page.')),
+    group('More aria2 servers', servers, h('div', {}, button('Add server', () => { s.servers.push({ id: '', name: `Server ${s.servers.length + 2}`, rpc_url: 'http://127.0.0.1:6800/jsonrpc', rpc_secret: '', options: {} }); drawServers(); }))),
     group('General', field(s, 'timezone', 'Timezone'), field(s, 'poll_ms', 'Refresh interval (ms)', 'number'), field(s, 'retention_days', 'Keep speed history (days)', 'number')),
     group('Weekly bandwidth windows', windows, h('div', {}, button('Add window', () => { s.windows.push({ name: 'Night', days: [0, 1, 2, 3, 4, 5, 6], start: '08:00', end: '17:00', action: 'limit', limit: '1M' }); drawWindows(); }))),
     group('Notify me when', Object.keys(s.events).map((k) => field(s.events, k, k.replace('_', ' '), 'checkbox'))),
@@ -396,7 +438,8 @@ function connect() {
     const m = JSON.parse(e.data);
     if (m.type === 'snapshot') onSnapshot(m);
     else if (m.type === 'toast') toast(`${m.event.replace('_', ' ')}: ${m.message}`, m.event);
-    else if (view === 'settings' && Date.now() - savedAt > 5000) toast('Settings changed on the server. Reopen this page to see them.');
+    else if (m.type === 'settings') api('/settings').then(setServers).catch(() => {});
+    if (m.type === 'settings' && view === 'settings' && Date.now() - savedAt > 5000) toast('Settings changed on the server. Reopen this page to see them.');
   };
   source.onerror = () => { $('#conn').textContent = 'reconnecting'; if (source?.readyState === EventSource.CLOSED) showLogin(); };
   $('#nav').hidden = $('#logout').hidden = false;
@@ -404,12 +447,12 @@ function connect() {
 }
 function showLogin() {
   source?.close(); source = null; dialog.close();
-  $('#nav').hidden = $('#logout').hidden = true; $('#conn').textContent = '';
+  $('#nav').hidden = $('#logout').hidden = $('#server').hidden = true; $('#conn').textContent = '';
   const user = h('input', { autocomplete: 'username', required: true }), pass = h('input', { type: 'password', autocomplete: 'current-password', required: true });
   const error = h('p', { className: 'bad', role: 'alert' });
   put(main, h('form', { className: 'login', onsubmit: async (e) => {
     e.preventDefault();
-    try { await api('/login', 'POST', { username: user.value, password: pass.value }); connect(); } catch (x) { error.textContent = x.message; }
+    try { await api('/login', 'POST', { username: user.value, password: pass.value }); await start(); } catch (x) { error.textContent = x.message; }
   } }, h('h2', {}, 'Sign in to AriaDeck'), h('label', {}, 'Username', user), h('label', {}, 'Password', pass), h('button', { className: 'primary' }, 'Sign in'), error));
 }
 const saved = localStorage.getItem('theme');
@@ -422,4 +465,11 @@ $('#theme').onclick = () => {
 $('#logout').onclick = () => run(() => api('/logout', 'POST')).then(showLogin);
 addEventListener('hashchange', route);
 addEventListener('resize', () => { graph(); open_?.redraw(); });
-api('/settings').then(connect).catch(showLogin);
+$('#server').onchange = (e) => { selectServer(e.target.value); route(); };
+const start = () => api('/settings').catch(async (e) => {
+  // The remembered server may have been removed.
+  if (server === 'default') throw e;
+  server = 'default';
+  return api('/settings');
+}).then((s) => { setServers(s); selectServer(serverNames[server] ? server : 'default'); connect(); });
+start().catch(showLogin);

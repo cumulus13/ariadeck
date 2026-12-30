@@ -1,0 +1,30 @@
+services:
+  ariadeck:
+    build:
+      context: .
+      dockerfile: Dockerfile1
+    image: ariadeck
+    container_name: ariadeck
+    hostname: ariadeck
+    depends_on:
+      pg:
+        condition: service_healthy
+    env_file:
+      - .env
+    ports:
+      - "8210:8210"
+      - "6881-6889:6881-6889"
+      - "6881-6889:6881-6889/udp"
+    volumes:
+      - "/containers/ariadeck/data:/data:rw"
+      - "/downloads:/downloads:rw"
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 256M
+        reservations:
+          memory: 75M
+    extends:
+      file: ../logging.yml
+      service: logging-gelf

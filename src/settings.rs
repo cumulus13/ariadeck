@@ -12,6 +12,10 @@ pub const EVENTS: [&str; 11] = [
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// Display name of the primary server, configured by `rpc_url` / `rpc_secret` / `aria2_options`.
+    pub default_name: String,
+    /// Additional aria2 servers.
+    pub servers: Vec<Server>,
     pub rpc_url: String,
     pub rpc_secret: String,
     /// aria2 global options, applied live with `aria2.changeGlobalOption`.
@@ -26,6 +30,19 @@ pub struct Settings {
     pub webhook: Webhook,
     pub ntfy: Ntfy,
     pub windows: Vec<Window>,
+}
+
+/// The primary server's id. Extra servers get a random id that survives renames.
+pub const DEFAULT: &str = "default";
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Server {
+    pub id: String,
+    pub name: String,
+    pub rpc_url: String,
+    pub rpc_secret: String,
+    pub options: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -84,6 +101,8 @@ impl Default for Settings {
             ("max-overall-upload-limit", "0"), ("continue", "true"),
         ];
         Self {
+            default_name: "Default".into(),
+            servers: Vec::new(),
             rpc_url: "http://127.0.0.1:6800/jsonrpc".into(),
             rpc_secret: String::new(),
             aria2_options: options.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
@@ -114,12 +133,37 @@ impl Settings {
          &mut self.email.password, &mut self.ntfy.token, &mut self.webhook.url]
     }
 
+    /// Every configured server: (id, name).
+    pub fn server_list(&self) -> Vec<(String, String)> {
+        std::iter::once((DEFAULT.to_string(), self.default_name.clone()))
+            .chain(self.servers.iter().map(|s| (s.id.clone(), s.name.clone())))
+            .collect()
+    }
+
+    /// (rpc_url, rpc_secret) of a server.
+    pub fn connection(&self, id: &str) -> Option<(&str, &str)> {
+        if id == DEFAULT { return Some((&self.rpc_url, &self.rpc_secret)); }
+        self.servers.iter().find(|s| s.id == id).map(|s| (s.rpc_url.as_str(), s.rpc_secret.as_str()))
+    }
+
+    pub fn options_of(&self, id: &str) -> Option<&BTreeMap<String, String>> {
+        if id == DEFAULT { return Some(&self.aria2_options); }
+        self.servers.iter().find(|s| s.id == id).map(|s| &s.options)
+    }
+
+    pub fn server_name(&self, id: &str) -> String {
+        self.server_list().into_iter().find(|s| s.0 == id).map_or_else(|| id.to_string(), |s| s.1)
+    }
+
     pub fn masked(&self) -> Self {
         let mut c = self.clone();
         for s in c.secrets() {
             if !s.is_empty() { *s = MASK.into(); }
         }
-        for (k, v) in c.aria2_options.iter_mut() {
+        for server in c.servers.iter_mut() {
+            if !server.rpc_secret.is_empty() { server.rpc_secret = MASK.into(); }
+        }
+        for (k, v) in c.aria2_options.iter_mut().chain(c.servers.iter_mut().flat_map(|s| s.options.iter_mut())) {
             if is_secret_option(k) && !v.is_empty() { *v = MASK.into(); }
         }
         c
@@ -131,6 +175,13 @@ impl Settings {
         for (new, prev) in self.secrets().into_iter().zip(prev.secrets()) {
             if new == MASK { *new = prev.clone(); }
             else if new.contains(MASK) { return Err("a hidden value was partly edited: clear the field and type the whole value".into()); }
+        }
+        for server in self.servers.iter_mut() {
+            let stored = old.servers.iter().find(|s| s.id == server.id);
+            if server.rpc_secret == MASK { server.rpc_secret = stored.map(|s| s.rpc_secret.clone()).unwrap_or_default(); }
+            for (k, v) in server.options.iter_mut() {
+                if v == MASK { *v = stored.and_then(|s| s.options.get(k).cloned()).unwrap_or_default(); }
+            }
         }
         for (k, v) in self.aria2_options.iter_mut() {
             if v == MASK { *v = old.aria2_options.get(k).cloned().unwrap_or_default(); }
@@ -159,6 +210,18 @@ impl Settings {
             e.from = format!("\"{}\" <{}>", e.from.replace(['"', '\\'], ""), e.username);
         }
         self.aria2_options.retain(|_, v| !v.trim().is_empty());
+        trim(&mut self.default_name);
+        if self.default_name.is_empty() { self.default_name = "Default".into(); }
+        for server in self.servers.iter_mut() {
+            trim(&mut server.name);
+            trim(&mut server.rpc_url);
+            if !server.rpc_url.is_empty() && !server.rpc_url.contains("://") { server.rpc_url = format!("http://{}", server.rpc_url); }
+            if server.id.is_empty() || server.id == DEFAULT {
+                server.id = crate::auth::random_token(8);
+                server.options.entry("max-concurrent-downloads".into()).or_insert_with(|| "1".into());
+            }
+            server.options.retain(|_, v| !v.trim().is_empty());
+        }
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -169,7 +232,16 @@ impl Settings {
         if !(500..=10_000).contains(&self.poll_ms) { return Err("poll interval must be 500-10000 ms".into()); }
         if !(1..=365).contains(&self.retention_days) { return Err("retention must be 1-365 days".into()); }
         let hooks = std::env::var("ARIA2_ALLOW_HOOKS").is_ok_and(|v| v == "true");
-        for (k, v) in &self.aria2_options {
+        let mut names = vec![self.default_name.to_lowercase()];
+        for server in &self.servers {
+            if server.name.is_empty() { return Err("every server needs a name".into()); }
+            if names.contains(&server.name.to_lowercase()) { return Err(format!("server name '{}' is used twice", server.name)); }
+            names.push(server.name.to_lowercase());
+            if !server.rpc_url.starts_with("http://") && !server.rpc_url.starts_with("https://") {
+                return Err(format!("server '{}': RPC URL must start with http:// or https://", server.name));
+            }
+        }
+        for (k, v) in self.aria2_options.iter().chain(self.servers.iter().flat_map(|s| &s.options)) {
             if crate::daemon::find(k).is_none() { return Err(format!("unknown aria2 option '{k}'")); }
             if let Some(why) = crate::daemon::locked(k, hooks) { return Err(format!("'{k}': {why}")); }
             // A newline would smuggle extra lines into aria2.conf.

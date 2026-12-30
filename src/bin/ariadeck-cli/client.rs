@@ -8,6 +8,8 @@ use std::{path::PathBuf, time::Duration};
 pub struct Client {
     http: reqwest::Client,
     pub base: String,
+    /// Selected server id.
+    pub server: String,
     cookie: String,
 }
 
@@ -37,13 +39,14 @@ impl Client {
         // Never send a saved session to a different server.
         let cookie = if file["url"].as_str() == Some(&base) { file["cookie"].as_str().unwrap_or("").into() } else { String::new() };
         let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).build()?;
-        Ok(Self { http, base, cookie })
+        Ok(Self { http, base, cookie, server: "default".into() })
     }
 
     pub fn signed_in(&self) -> bool { !self.cookie.is_empty() }
 
     fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
-        self.http.request(method, format!("{}/api{path}", self.base))
+        let join = if path.contains('?') { '&' } else { '?' };
+        self.http.request(method, format!("{}/api{path}{join}server={}", self.base, self.server))
             .header("X-AriaDeck", "1")
             .header(header::COOKIE, &self.cookie)
     }
@@ -54,7 +57,7 @@ impl Client {
         let res = req.send().await.with_context(|| format!("cannot reach {}", self.base))?;
         let status = res.status();
         let data: Value = res.json().await.unwrap_or_default();
-        if status == StatusCode::UNAUTHORIZED && path != "/login" {
+        if status == StatusCode::UNAUTHORIZED && !path.starts_with("/login") {
             bail!("not signed in: run `ariadeck-cli login`");
         }
         if !status.is_success() {
@@ -111,7 +114,9 @@ impl Client {
             while let Some(end) = buffer.iter().position(|b| *b == b'\n') {
                 let line: Vec<u8> = buffer.drain(..=end).collect();
                 let Some(data) = line.strip_prefix(b"data:") else { continue };
-                if let Ok(value) = serde_json::from_slice(data) {
+                if let Ok(value) = serde_json::from_slice::<Value>(data) {
+                    // Snapshots of other servers are not ours to show.
+                    if value["type"] == "snapshot" && value["server"] != self.server.as_str() { continue; }
                     if !on(value) { return Ok(()); }
                 }
             }
@@ -136,6 +141,22 @@ impl Client {
             [] => bail!("no download matches '{prefix}'"),
             _ => bail!("'{prefix}' matches several downloads"),
         }
+    }
+
+    /// (id, name) of every server AriaDeck knows.
+    pub async fn servers(&self) -> Result<Vec<(String, String)>> {
+        let s = self.get("/settings").await?;
+        let mut out = vec![("default".to_string(), text(&s["default_name"]))];
+        out.extend(s["servers"].as_array().into_iter().flatten().map(|x| (text(&x["id"]), text(&x["name"]))));
+        Ok(out)
+    }
+
+    pub async fn choose(&mut self, name: &str) -> Result<()> {
+        let all = self.servers().await?;
+        let found = all.iter().find(|s| s.0 == name || s.1.eq_ignore_ascii_case(name))
+            .ok_or_else(|| anyhow!("no server '{name}'; known: {}", all.iter().map(|s| s.1.as_str()).collect::<Vec<_>>().join(", ")))?;
+        self.server = found.0.clone();
+        Ok(())
     }
 
     pub async fn snapshot(&self) -> Result<Value> {

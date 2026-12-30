@@ -54,12 +54,23 @@ pub enum Command {
     /// AriaDeck settings, addressed with dot paths such as telegram.chat_id or windows.0.start
     #[command(subcommand)]
     Settings(SettingsCmd),
+    /// aria2 servers
+    #[command(subcommand)]
+    Servers(Servers),
     /// Send a test notification
     Test { channel: String },
     /// Recent notification deliveries
     Notifications,
     /// Change the password
     Passwd,
+}
+
+#[derive(Subcommand)]
+pub enum Servers {
+    List,
+    /// e.g. servers add nas http://192.168.1.5:6800/jsonrpc --secret S
+    Add { name: String, #[arg(value_name = "RPC_URL")] rpc_url: String, #[arg(long, default_value = "")] secret: String },
+    Rm { name: String },
 }
 
 #[derive(Subcommand)]
@@ -223,7 +234,7 @@ pub async fn run(mut c: Client, command: Command) -> Result<()> {
             let body = match file {
                 Some(f) => { let (kind, data) = read_upload(&f)?; json!({ kind: data, "options": map }) }
                 None if uris.is_empty() => bail!("give at least one link, or --file"),
-                None => json!({ "uris": uris, "options": map }),
+                None => json!({ "uris": uris.iter().flat_map(|u| crate::links::split(u)).collect::<Vec<_>>(), "options": map }),
             };
             for gid in c.post("/downloads", body).await?["gids"].as_array().into_iter().flatten() {
                 println!("added {}", text(gid));
@@ -297,6 +308,24 @@ pub async fn run(mut c: Client, command: Command) -> Result<()> {
                     report(c.put("/settings", settings).await?);
                 }
             }
+        }
+        Command::Servers(cmd) => {
+            if let Servers::List = cmd {
+                for (id, name) in c.servers().await? { println!("{:<10} {}", id, clean(&name)); }
+                return Ok(());
+            }
+            let mut s = c.get("/settings").await?;
+            let list = s["servers"].as_array_mut().context("server does not support several aria2 servers")?;
+            match cmd {
+                Servers::Add { name, rpc_url, secret } => list.push(json!({ "id": "", "name": name, "rpc_url": rpc_url, "rpc_secret": secret, "options": {} })),
+                Servers::Rm { name } => {
+                    let before = list.len();
+                    list.retain(|x| !text(&x["name"]).eq_ignore_ascii_case(&name) && text(&x["id"]) != name);
+                    if list.len() == before { bail!("no extra server '{name}'"); }
+                }
+                Servers::List => {}
+            }
+            report(c.put("/settings", s).await?);
         }
         Command::Test { channel } => {
             let settings = c.get("/settings").await?;

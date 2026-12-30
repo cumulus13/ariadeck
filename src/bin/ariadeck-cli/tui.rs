@@ -1,5 +1,5 @@
 //! Full-screen mode. Network work runs in tasks and reports back over one channel.
-use crate::{client::*, commands::{encode, pair, parse_repeat, parse_time, read_upload, set_path}};
+use crate::{links, client::*, commands::{encode, pair, parse_repeat, parse_time, read_upload, set_path}};
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{
@@ -14,7 +14,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 const TABS: [&str; 5] = ["Downloads", "History", "Schedule", "aria2 options", "Settings"];
 const RANGES: [(u32, &str); 4] = [(0, "live"), (60, "1 hour"), (1440, "24 hours"), (10080, "7 days")];
 
-enum Msg { Key(KeyEvent), Redraw, Server(Value), Offline(String), Data(What, Value), Done(String), Failed(String), SignedIn(Client) }
+enum Msg { Key(KeyEvent), Paste(String), Servers(Vec<(String, String)>), Redraw, Server(Value), Offline(String), Data(What, Value), Done(String), Failed(String), SignedIn(Client) }
 #[derive(Clone)]
 enum What { History, Schedules, Options, Settings, Speed, Detail(String), DetailSpeed(String), Log }
 
@@ -23,14 +23,15 @@ fn field(label: &str, value: &str) -> Field { Field { label: label.into(), value
 fn secret(label: &str) -> Field { Field { label: label.into(), value: String::new(), secret: true } }
 
 #[derive(Clone)]
-enum Submit { Login, Add, Schedule, Window, Password, Option(String), Setting(String), Search, Filter }
+enum Submit { Login, NewServer, Add, Schedule, Window, Password, Option(String), Setting(String), Search, Filter }
 struct Form { title: String, fields: Vec<Field>, at: usize, submit: Submit, help: String }
-enum Popup { None, Form(Form), Detail(String), Confirm(String, Confirm), Text(String, String) }
+enum Popup { None, Servers(usize), Form(Form), Detail(String), Confirm(String, Confirm), Text(String, String) }
 #[derive(Clone)]
-enum Confirm { Remove(String), ClearHistory, DeleteSchedule(i64), DeleteWindow(usize) }
+enum Confirm { Remove(String), ClearHistory, DeleteSchedule(i64), DeleteWindow(usize), DeleteServer(usize) }
 
 struct App {
     client: Client,
+    servers: Vec<(String, String)>,
     tx: UnboundedSender<Msg>,
     tab: usize,
     cursor: [usize; 5],
@@ -63,8 +64,9 @@ fn flatten(prefix: &str, v: &Value, out: &mut Vec<(String, Value)>) {
     let join = |k: &str| if prefix.is_empty() { k.to_string() } else { format!("{prefix}.{k}") };
     match v {
         Value::Object(m) => m.iter().filter(|(k, _)| !(prefix.is_empty() && *k == "aria2_options")).for_each(|(k, v)| flatten(&join(k), v, out)),
-        Value::Array(a) if prefix == "windows" => a.iter().enumerate().for_each(|(i, v)| flatten(&join(&i.to_string()), v, out)),
-        other => out.push((prefix.to_string(), other.clone())),
+        Value::Array(a) if prefix == "windows" || prefix == "servers" => a.iter().enumerate().for_each(|(i, v)| flatten(&join(&i.to_string()), v, out)),
+        other if !(prefix.starts_with("servers.") && (prefix.ends_with(".id") || prefix.contains(".options"))) => out.push((prefix.to_string(), other.clone())),
+        _ => {}
     }
 }
 
@@ -144,6 +146,27 @@ impl App {
         }));
     }
 
+    fn load_servers(&self) {
+        let (c, tx) = (self.client.clone(), self.tx.clone());
+        tokio::spawn(async move { if let Ok(list) = c.servers().await { let _ = tx.send(Msg::Servers(list)); } });
+    }
+
+    fn server_name(&self) -> String {
+        self.servers.iter().find(|s| s.0 == self.client.server).map_or_else(|| "Default".into(), |s| clean(&s.1))
+    }
+
+    fn select_server(&mut self, index: usize) {
+        let Some((id, name)) = self.servers.get(index).cloned() else { return };
+        self.client.server = id;
+        self.snap = Value::Null;
+        self.live = std::iter::repeat_n((0, 0), 180).collect();
+        (self.sparks, self.cursor, self.page) = (HashMap::new(), [0; 5], 0);
+        (self.history, self.schedules, self.options, self.ranged) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        self.connect();
+        self.reload();
+        self.say(format!("server: {name}"), false);
+    }
+
     fn login_form(&mut self) {
         self.popup = Popup::Form(Form { title: format!("Sign in to {}", self.client.base), fields: vec![field("Username", "admin"), secret("Password")],
             at: 1, submit: Submit::Login, help: "Enter signs in, Esc quits".into() });
@@ -162,6 +185,11 @@ impl App {
     fn on(&mut self, msg: Msg) {
         match msg {
             Msg::Key(k) => self.key(k),
+            Msg::Paste(text) => {
+                // Pasted line breaks separate links; they must not submit the form.
+                if let Popup::Form(f) = &mut self.popup { f.fields[f.at].value.push_str(text.trim_end_matches(['\r', '\n'])); }
+            }
+            Msg::Servers(list) => self.servers = list,
             Msg::Redraw => {}
             Msg::Server(v) => match v["type"].as_str() {
                 Some("snapshot") => self.on_snapshot(v),
@@ -175,7 +203,12 @@ impl App {
                     What::History => self.history = list(),
                     What::Schedules => self.schedules = list(),
                     What::Options => { self.managed = v["managed"] == true; self.options = v["options"].as_array().cloned().unwrap_or_default(); }
-                    What::Settings => self.settings = v,
+                    What::Settings => {
+                        let mut list = vec![("default".to_string(), text(&v["default_name"]))];
+                        list.extend(v["servers"].as_array().into_iter().flatten().map(|x| (text(&x["id"]), text(&x["name"]))));
+                        self.servers = list;
+                        self.settings = v;
+                    }
                     What::Speed => self.ranged = samples(&v),
                     What::Detail(g) => if matches!(&self.popup, Popup::Detail(open) if *open == g) { self.detail = v },
                     What::DetailSpeed(g) => if matches!(&self.popup, Popup::Detail(open) if *open == g) { self.detail_speed = samples(&v) },
@@ -193,7 +226,7 @@ impl App {
                 self.say(m, true);
                 self.reload();
             }
-            Msg::SignedIn(c) => { self.client = c; self.popup = Popup::None; self.say("signed in", false); self.connect(); self.reload(); }
+            Msg::SignedIn(c) => { self.client = c; self.popup = Popup::None; self.say("signed in", false); self.connect(); self.load_servers(); self.reload(); }
         }
     }
 
@@ -237,6 +270,13 @@ impl App {
             Popup::Confirm(question, what) => {
                 if matches!(k.code, KeyCode::Char('y' | 'Y')) { self.confirmed(what); } else if !matches!(k.code, KeyCode::Esc | KeyCode::Char('n')) { self.popup = Popup::Confirm(question, what); }
             }
+            Popup::Servers(at) => match k.code {
+                KeyCode::Down | KeyCode::Char('j') => self.popup = Popup::Servers((at + 1).min(self.servers.len().saturating_sub(1))),
+                KeyCode::Up | KeyCode::Char('k') => self.popup = Popup::Servers(at.saturating_sub(1)),
+                KeyCode::Enter => self.select_server(at),
+                KeyCode::Esc | KeyCode::Char('q') => {}
+                _ => self.popup = Popup::Servers(at),
+            },
             popup @ (Popup::Detail(_) | Popup::Text(..)) => if !matches!(k.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) { self.popup = popup; },
             Popup::None => self.command(k),
         }
@@ -248,6 +288,10 @@ impl App {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('?') => self.popup = Popup::Text("Keys".into(), HELP.into()),
             KeyCode::Char('T') => self.dark = !self.dark,
+            KeyCode::Char('s') => {
+                let at = self.servers.iter().position(|s| s.0 == self.client.server).unwrap_or(0);
+                self.popup = Popup::Servers(at);
+            }
             KeyCode::Tab | KeyCode::Right => { self.tab = (self.tab + 1) % 5; self.reload(); }
             KeyCode::BackTab | KeyCode::Left => { self.tab = (self.tab + 4) % 5; self.reload(); }
             KeyCode::Char(c @ '1'..='5') => { self.tab = c as usize - '1' as usize; self.reload(); }
@@ -266,7 +310,7 @@ impl App {
     }
 
     fn add_form(&mut self) {
-        self.form("Add downloads", Submit::Add, vec![field("Links (space separated)", ""), field("or torrent/metalink file", ""), field("Folder", ""),
+        self.form("Add downloads", Submit::Add, vec![field("Links (paste; spaces in a link are fine)", ""), field("or torrent/metalink file", ""), field("Folder", ""),
             field("File name", ""), field("Speed limit", ""), field("Other options k=v (space separated)", "")], "Tab next field, Enter adds, Esc cancels");
     }
 
@@ -320,7 +364,7 @@ impl App {
         match key {
             KeyCode::Char('a') => {
                 let soon = (chrono::Local::now() + chrono::Duration::hours(1)).format("%Y-%m-%d %H:%M").to_string();
-                self.form("Schedule a download", Submit::Schedule, vec![field("Name", ""), field("Links (space separated)", ""), field("Start (local)", &soon),
+                self.form("Schedule a download", Submit::Schedule, vec![field("Name", ""), field("Links (paste)", ""), field("Start (local)", &soon),
                     field("Repeat", "once")], "Repeat: once, hourly, daily, weekly or seconds");
             }
             KeyCode::Char('x') | KeyCode::Delete => if let Some(s) = self.schedules.get(at) {
@@ -383,6 +427,11 @@ impl App {
                     self.post(format!("/notifications/test/{channel}"), self.settings.clone(), "test sent");
                 } else { self.say("select a notification channel's row, then press t", true); }
             }
+            KeyCode::Char('N') => self.form("Add aria2 server", Submit::NewServer, vec![field("Name", ""), field("RPC URL", "http://127.0.0.1:6800/jsonrpc"), secret("RPC secret")], "Enter adds; switch with s"),
+            KeyCode::Char('D') => match path.strip_prefix("servers.").and_then(|r| r.split('.').next()).and_then(|i| i.parse().ok()) {
+                Some(i) => self.popup = Popup::Confirm("Remove this aria2 server?".into(), Confirm::DeleteServer(i)),
+                None => self.say("select a row of an extra server first", true),
+            },
             KeyCode::Char('l') => self.fetch(What::Log, "/notifications".into()),
             KeyCode::Char('n') => self.form("New bandwidth window", Submit::Window, vec![field("Name", "Night"), field("Days (0=Mon..6=Sun)", "0,1,2,3,4,5,6"),
                 field("From", "08:00"), field("To", "17:00"), field("Action (pause/limit)", "limit"), field("Limit", "1M")], "Enter adds the window"),
@@ -400,6 +449,13 @@ impl App {
             Confirm::Remove(g) => self.send(reqwest::Method::DELETE, format!("/downloads/{g}"), None, "removed"),
             Confirm::ClearHistory => self.send(reqwest::Method::DELETE, "/history".into(), None, "history cleared"),
             Confirm::DeleteSchedule(id) => self.send(reqwest::Method::DELETE, format!("/schedules/{id}"), None, "schedule deleted"),
+            Confirm::DeleteServer(i) => {
+                let mut s = self.settings.clone();
+                if let Some(list) = s["servers"].as_array_mut().filter(|l| i < l.len()) {
+                    if list.remove(i)["id"] == self.client.server.as_str() { self.select_server(0); }
+                    self.save_settings(s, "server removed");
+                }
+            }
             Confirm::DeleteWindow(i) => {
                 let mut s = self.settings.clone();
                 if let Some(w) = s["windows"].as_array_mut().filter(|w| i < w.len()) { w.remove(i); self.save_settings(s, "window deleted"); }
@@ -429,17 +485,23 @@ impl App {
                     json!({ kind: data, "options": options })
                 } else {
                     anyhow::ensure!(!v[0].trim().is_empty(), "enter a link or a file");
-                    json!({ "uris": words(&v[0]), "options": options })
+                    json!({ "uris": links::split(&v[0]), "options": options })
                 };
                 self.post("/downloads".into(), body, "added to queue");
             }
-            Submit::Schedule => self.post("/schedules".into(), json!({ "name": v[0], "uris": words(&v[1]), "run_at": parse_time(v[2].trim())?, "repeat_secs": parse_repeat(&v[3])? }), "scheduled"),
+            Submit::Schedule => self.post("/schedules".into(), json!({ "name": v[0], "uris": links::split(&v[1]), "run_at": parse_time(v[2].trim())?, "repeat_secs": parse_repeat(&v[3])? }), "scheduled"),
             Submit::Window => {
                 let days = v[1].split(',').map(|d| d.trim().parse::<u8>()).collect::<Result<Vec<_>, _>>().map_err(|_| anyhow::anyhow!("days are numbers 0-6"))?;
                 let mut s = self.settings.clone();
                 s["windows"].as_array_mut().ok_or_else(|| anyhow::anyhow!("settings are still loading"))?
                     .push(json!({ "name": v[0], "days": days, "start": v[2], "end": v[3], "action": v[4], "limit": v[5] }));
                 self.save_settings(s, "window added");
+            }
+            Submit::NewServer => {
+                let mut s = self.settings.clone();
+                s["servers"].as_array_mut().ok_or_else(|| anyhow::anyhow!("settings are still loading"))?
+                    .push(json!({ "id": "", "name": v[0], "rpc_url": v[1], "rpc_secret": v[2], "options": {} }));
+                self.save_settings(s, "server added");
             }
             Submit::Password => self.post("/password".into(), json!({ "current": v[0], "new": v[1] }), "password changed"),
             Submit::Option(name) => self.save_option(name, &v[0]),
@@ -499,7 +561,7 @@ impl App {
                 let [graph, list] = Layout::vertical([Constraint::Percentage(40), Constraint::Min(4)]).areas(body);
                 let data: Vec<(u64, u64)> = if self.range == 0 { self.live.iter().copied().collect() } else { self.ranged.clone() };
                 let stat = &self.snap["stat"];
-                self.chart(f, graph, &data, format!(" ↓ {}/s  ↑ {}/s  [{}] ", size(num(&stat["downloadSpeed"])), size(num(&stat["uploadSpeed"])), RANGES[self.range].1));
+                self.chart(f, graph, &data, format!(" {} (s: change)  ↓ {}/s  ↑ {}/s  [{}] ", self.server_name(), size(num(&stat["downloadSpeed"])), size(num(&stat["uploadSpeed"])), RANGES[self.range].1));
                 let items = self.items().iter().map(|d| {
                     let status = text(&d["status"]);
                     let color = match status.as_str() { "active" => self.down(), "paused" => self.up(), "error" => self.bad(), _ => self.mute() };
@@ -572,6 +634,15 @@ impl App {
     fn draw_popup(&self, f: &mut Frame) {
         match &self.popup {
             Popup::None => {}
+            Popup::Servers(at) => {
+                let area = self.popup_area(f, 50, self.servers.len() as u16 + 4, "aria2 server");
+                let lines: Vec<Line> = self.servers.iter().enumerate().map(|(i, s)| {
+                    let mark = if s.0 == self.client.server { "●" } else { " " };
+                    let line = Line::from(format!("{mark} {}", clean(&s.1)));
+                    if i == *at { line.add_modifier(Modifier::REVERSED) } else { line }
+                }).collect();
+                f.render_widget(Paragraph::new(lines), area);
+            }
             Popup::Confirm(q, _) => {
                 let area = self.popup_area(f, 70, 6, "Confirm");
                 f.render_widget(Paragraph::new(format!("{q}\n\ny = yes, n = no")).wrap(Wrap { trim: true }), area);
@@ -618,7 +689,7 @@ impl App {
     }
 }
 
-const HELP: &str = "Everywhere: 1-5 or Tab switch page, ↑↓/jk move, T light/dark, q quit
+const HELP: &str = "Everywhere: s choose aria2 server, 1-5 or Tab switch page, ↑↓/jk move, T light/dark, q quit
 Downloads: a add, space/p/r pause-resume, u/d/t reorder, x remove,
   Enter details and graph, P pause all, R resume all, C clear finished, g graph range
 History: Enter details, r download again, / search, n/b page, C clear
@@ -626,6 +697,7 @@ Schedule: a add, x delete
 aria2 options: Enter edit, / search, i description
 Settings: Enter edit or toggle, t test channel, l notification log,
   n new bandwidth window, x delete window, w change password
+  N new aria2 server, D remove the selected server
 In forms: Tab next field, Ctrl+U clear, Enter submit, Esc cancel
   In a secret field, empty keeps the value and a single - erases it.";
 
@@ -635,6 +707,7 @@ pub async fn run(client: Client) -> Result<()> {
     std::thread::spawn(move || loop {
         let msg = match event::read() {
             Ok(Event::Key(k)) if k.kind != KeyEventKind::Release => Msg::Key(k),
+            Ok(Event::Paste(text)) => Msg::Paste(text),
             Ok(Event::Resize(..)) => Msg::Redraw,
             Ok(_) => continue,
             Err(_) => break,
@@ -643,7 +716,7 @@ pub async fn run(client: Client) -> Result<()> {
     });
     let signed_in = client.signed_in();
     let mut app = App {
-        client, tx, tab: 0, cursor: [0; 5], popup: Popup::None, snap: Value::Null,
+        client, servers: Vec::new(), tx, tab: 0, cursor: [0; 5], popup: Popup::None, snap: Value::Null,
         live: std::iter::repeat_n((0, 0), 180).collect(), sparks: HashMap::new(), range: 0, ranged: Vec::new(),
         history: Vec::new(), page: 0, search: String::new(), schedules: Vec::new(), options: Vec::new(), managed: false,
         filter: String::new(), settings: Value::Null, detail: Value::Null, detail_speed: Vec::new(),
@@ -655,21 +728,28 @@ pub async fn run(client: Client) -> Result<()> {
     if signed_in {
         // Check the saved session before opening the event stream.
         match app.client.get("/settings").await {
-            Ok(v) => { app.settings = v; app.connect(); }
+            Ok(v) => { app.settings = v; app.connect(); app.load_servers(); }
             Err(e) => { app.say(format!("{e:#}"), true); app.login_form(); }
         }
     } else {
         app.login_form();
     }
+    // Deliver a paste as one event where the terminal supports it.
+    let _ = crossterm::execute!(std::io::stdout(), event::EnableBracketedPaste);
     let result = loop {
         if let Err(e) = terminal.draw(|f| app.draw(f)) { break Err(e.into()); }
         match tokio::time::timeout(Duration::from_secs(1), rx.recv()).await {
-            Ok(Some(msg)) => app.on(msg),
+            Ok(Some(msg)) => {
+                app.on(msg);
+                // Handle everything queued before redrawing, so a long typed-in paste stays fast.
+                while let Ok(more) = rx.try_recv() { app.on(more); }
+            }
             Ok(None) => break Ok(()),
             Err(_) => {}
         }
         if app.quit { break Ok(()); }
     };
+    let _ = crossterm::execute!(std::io::stdout(), event::DisableBracketedPaste);
     ratatui::restore();
     result
 }

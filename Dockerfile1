@@ -1,0 +1,44 @@
+FROM alpine:latest
+
+ARG TZ=Asia/Jakarta
+ARG APP_VERSION=0.1.14
+
+ENV TZ=${TZ}
+
+LABEL org.opencontainers.image.title="AriaDeck" \
+      org.opencontainers.image.version="${APP_VERSION}"
+
+RUN apk add --no-cache \
+      ca-certificates \
+      tzdata \
+      bash \
+      procps \
+      net-tools \
+      iputils \
+      nano \
+      fish \
+      aria2 \
+  && if [ -f "/usr/share/zoneinfo/${TZ}" ]; then \
+       ln -snf "/usr/share/zoneinfo/${TZ}" /etc/localtime \
+       && echo "${TZ}" > /etc/timezone; \
+     fi
+
+RUN mkdir -p /data /downloads /etc/ariadeck
+ENV ARIADECK_BIND=0.0.0.0:8210 \
+    ARIA2_MANAGED=true \
+    ARIADECK_DATA=/data
+
+COPY ariadeck-v${APP_VERSION}-linux-amd64.tar.gz /tmp/
+
+RUN mkdir -p /tmp/ariadeck-extract \
+  && tar -zxvf /tmp/ariadeck-v${APP_VERSION}-linux-amd64.tar.gz -C /tmp/ariadeck-extract \
+  && mv /tmp/ariadeck-extract/ariadeck /tmp/ariadeck-extract/ariadeck-cli /usr/bin/ \
+  && chmod +x /usr/bin/ariadeck /usr/bin/ariadeck-cli \
+  && rm -rf /tmp/ariadeck-extract /tmp/ariadeck-v${APP_VERSION}-linux-amd64.tar.gz
+
+WORKDIR /downloads
+
+EXPOSE 8210
+
+HEALTHCHECK --interval=30s --timeout=5s CMD wget -qO /dev/null http://127.0.0.1:8210/healthz || exit 1
+ENTRYPOINT ["ariadeck"]

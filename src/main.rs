@@ -3,6 +3,7 @@ mod aria2;
 mod auth;
 mod daemon;
 mod error;
+mod links;
 mod monitor;
 mod notify;
 mod scheduler;
@@ -109,7 +110,7 @@ async fn main() -> Result<()> {
     }
     tokio::spawn(daemon::supervise(app.clone()));
     tokio::spawn(state::watch_settings(app.clone()));
-    tokio::spawn(monitor::run(app.clone()));
+    tokio::spawn(monitor::run_all(app.clone()));
     tokio::spawn(scheduler::run(app.clone()));
 
     let bind = env::var("ARIADECK_BIND").unwrap_or_else(|_| "127.0.0.1:8210".into());

@@ -51,13 +51,13 @@ pub fn transitions(old: Option<&str>, new: &str) -> Vec<&'static str> {
     out
 }
 
-pub async fn snapshot(app: &App) -> Result<Value> {
+pub async fn snapshot(app: &App, server: &str) -> Result<Value> {
     let keys = json!(KEYS);
     let (active, waiting, stopped, stat) = tokio::try_join!(
-        app.rpc("tellActive", vec![keys.clone()]),
-        app.rpc("tellWaiting", vec![json!(0), json!(1000), keys.clone()]),
-        app.rpc("tellStopped", vec![json!(0), json!(1000), keys.clone()]),
-        app.rpc("getGlobalStat", vec![]),
+        app.rpc(server, "tellActive", vec![keys.clone()]),
+        app.rpc(server, "tellWaiting", vec![json!(0), json!(1000), keys.clone()]),
+        app.rpc(server, "tellStopped", vec![json!(0), json!(1000), keys.clone()]),
+        app.rpc(server, "getGlobalStat", vec![]),
     )?;
     let mut items = Vec::new();
     for list in [active, waiting, stopped] {
@@ -66,29 +66,52 @@ pub async fn snapshot(app: &App) -> Result<Value> {
             items.push(d);
         }
     }
-    Ok(json!({ "type": "snapshot", "connected": true, "stat": stat, "items": items }))
+    Ok(json!({ "type": "snapshot", "server": server, "connected": true, "stat": stat, "items": items }))
 }
 
-async fn record(app: &App, d: &Value, status: &str) -> sqlx::Result<()> {
+async fn record(app: &App, server: &str, d: &Value, status: &str) -> sqlx::Result<()> {
     let finished = matches!(status, "complete" | "error" | "removed");
     sqlx::query(
-        "INSERT INTO downloads (gid,name,uris,dir,status,total,completed,uploaded,error,finished_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9, CASE WHEN $10 THEN now() END)
+        "INSERT INTO downloads (gid,name,uris,dir,status,total,completed,uploaded,error,finished_at,server)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9, CASE WHEN $10 THEN now() END, $11)
          ON CONFLICT (gid) DO UPDATE SET name=$2, uris=$3, dir=$4, status=$5, total=$6, completed=$7,
            uploaded=$8, error=$9, updated_at=now(),
            finished_at = CASE WHEN $10 THEN COALESCE(downloads.finished_at, now()) END")
         .bind(d["gid"].as_str().unwrap_or_default())
         .bind(name_of(d)).bind(uris_of(d)).bind(d["dir"].as_str().unwrap_or_default()).bind(status)
         .bind(num(&d["totalLength"])).bind(num(&d["completedLength"])).bind(num(&d["uploadLength"]))
-        .bind(d["errorMessage"].as_str().unwrap_or_default()).bind(finished)
+        .bind(d["errorMessage"].as_str().unwrap_or_default()).bind(finished).bind(server)
         .execute(&app.db).await?;
     Ok(())
 }
 
-pub async fn run(app: App) {
+/// One monitor per configured server; follows additions and removals in Settings.
+pub async fn run_all(app: App) {
+    let mut tasks: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+    let mut settings = app.settings.subscribe();
+    loop {
+        let wanted: Vec<String> = app.cfg().server_list().into_iter().map(|s| s.0).collect();
+        tasks.retain(|id, task| {
+            let keep = wanted.contains(id) && !task.is_finished();
+            if !keep { task.abort(); }
+            keep
+        });
+        for id in wanted {
+            tasks.entry(id.clone()).or_insert_with(|| tokio::spawn(run(app.clone(), id)));
+        }
+        if settings.changed().await.is_err() { break; }
+    }
+}
+
+async fn run(app: App, server: String) {
+    // With several servers, say which one an event is about.
+    let label = |app: &App, text: String| {
+        let s = app.cfg();
+        if s.servers.is_empty() { text } else { format!("[{}] {text}", s.server_name(&server)) }
+    };
     let mut known: HashMap<String, (String, i64)> = loop {
         let rows: sqlx::Result<Vec<(String, String, i64)>> =
-            sqlx::query_as("SELECT gid, status, completed FROM downloads").fetch_all(&app.db).await;
+            sqlx::query_as("SELECT gid, status, completed FROM downloads WHERE server = $1").bind(&server).fetch_all(&app.db).await;
         match rows {
             Ok(r) => break r.into_iter().map(|(g, s, c)| (g, (s, c))).collect(),
             Err(e) => tracing::warn!("loading history: {e}"),
@@ -101,17 +124,17 @@ pub async fn run(app: App) {
 
     loop {
         let cfg = app.cfg();
-        match snapshot(&app).await {
+        match snapshot(&app, &server).await {
             Ok(snap) => {
                 if connected != Some(true) {
                     // Unfinished rows that aria2 no longer knows (restarted without a session) are stale.
                     let ids: Vec<String> = snap["items"].as_array().into_iter().flatten()
                         .filter_map(|d| d["gid"].as_str().map(str::to_string)).collect();
                     if let Err(e) = sqlx::query("UPDATE downloads SET status='lost', updated_at=now()
-                            WHERE status IN ('active','waiting','paused') AND NOT (gid = ANY($1))")
-                        .bind(ids).execute(&app.db).await { tracing::warn!("marking stale rows: {e}"); }
-                    if connected == Some(false) { notify::emit(&app, "aria2_up", "Connection to aria2 restored".into()); }
-                    if let Err(e) = app.apply_aria2_options().await { tracing::warn!("applying options: {e:#}"); }
+                            WHERE server = $2 AND status IN ('active','waiting','paused') AND NOT (gid = ANY($1))")
+                        .bind(ids).bind(&server).execute(&app.db).await { tracing::warn!("marking stale rows: {e}"); }
+                    if connected == Some(false) { notify::emit(&app, "aria2_up", label(&app, "Connection to aria2 restored".into())); }
+                    if let Err(e) = app.apply_server_options(&server).await { tracing::warn!("applying options: {e:#}"); }
                     connected = Some(true);
                 }
                 for d in snap["items"].as_array().into_iter().flatten() {
@@ -119,7 +142,7 @@ pub async fn run(app: App) {
                     let completed = num(&d["completedLength"]);
                     let old = known.get(gid).cloned();
                     if old.as_ref().is_some_and(|(s, c)| s == status && *c == completed) { continue; }
-                    if let Err(e) = record(&app, d, status).await {
+                    if let Err(e) = record(&app, &server, d, status).await {
                         tracing::warn!("recording {gid}: {e}");
                         continue; // retried on the next tick
                     }
@@ -128,14 +151,14 @@ pub async fn run(app: App) {
                         if event == "error" {
                             msg = format!("{msg}: {}", d["errorMessage"].as_str().unwrap_or("unknown error"));
                         }
-                        notify::emit(&app, event, msg);
+                        notify::emit(&app, event, label(&app, msg));
                     }
                     known.insert(gid.to_string(), (status.to_string(), completed));
                 }
                 if last_sample.elapsed() >= Duration::from_secs(5) {
                     last_sample = Instant::now();
-                    let _ = sqlx::query("INSERT INTO speed_samples (down, up) VALUES ($1,$2)")
-                        .bind(num(&snap["stat"]["downloadSpeed"])).bind(num(&snap["stat"]["uploadSpeed"]))
+                    let _ = sqlx::query("INSERT INTO speed_samples (down, up, server) VALUES ($1,$2,$3)")
+                        .bind(num(&snap["stat"]["downloadSpeed"])).bind(num(&snap["stat"]["uploadSpeed"])).bind(&server)
                         .execute(&app.db).await;
                 }
                 // Every tick, so that even a download lasting a second or two gets a graph.
@@ -150,10 +173,10 @@ pub async fn run(app: App) {
             Err(e) => {
                 if connected != Some(false) {
                     tracing::warn!("{e:#}");
-                    notify::emit(&app, "aria2_down", format!("{e:#}"));
+                    notify::emit(&app, "aria2_down", label(&app, format!("{e:#}")));
                     connected = Some(false);
                 }
-                let _ = app.events.send(json!({ "type": "snapshot", "connected": false, "error": format!("{e:#}"), "items": [] }));
+                let _ = app.events.send(json!({ "type": "snapshot", "server": server, "connected": false, "error": format!("{e:#}"), "items": [] }));
             }
         }
         if last_prune.is_none_or(|t| t.elapsed() > Duration::from_secs(3600)) {

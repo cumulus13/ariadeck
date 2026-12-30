@@ -77,7 +77,7 @@ impl Daemon {
                     live.insert(k.clone(), o.default.clone());
                 }
             }
-            if !live.is_empty() { app.rpc("changeGlobalOption", vec![json!(live)]).await?; }
+            if !live.is_empty() { app.rpc(crate::settings::DEFAULT, "changeGlobalOption", vec![json!(live)]).await?; }
             run.options = want.clone();
             return Ok(want.keys().filter(|k| find(k).is_some_and(|o| !o.live)).cloned().collect());
         }
@@ -89,7 +89,7 @@ impl Daemon {
             && changed.keys().all(|k| find(k).is_some_and(|o| o.live))
         {
             if !changed.is_empty() {
-                app.rpc("changeGlobalOption", vec![json!(changed)]).await?;
+                app.rpc(crate::settings::DEFAULT, "changeGlobalOption", vec![json!(changed)]).await?;
                 self.write_conf(&want, &conn)?;
                 run.options = want;
             }

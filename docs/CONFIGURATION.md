@@ -63,3 +63,12 @@ The "Send test" buttons use the values in the form, saved or not.
 [![Donate via Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/cumulus13)
  
 [Support me on Patreon](https://www.patreon.com/cumulus13)
+
+## Several aria2 servers
+Settings → **More aria2 servers** → Add server (name, RPC URL, secret) → Save. Choose one in the header dropdown.
+CLI: `ariadeck-cli servers add nas http://192.168.1.5:6800/jsonrpc --secret S`, then `--server nas`
+(or `ARIADECK_SERVER=nas`); in the interactive mode press `s`.
+
+Every server is monitored at the same time, with its own queue, history, speed graph, schedules and aria2 options.
+Bandwidth windows and notification settings apply to all. `ARIA2_MANAGED` runs only the first (primary) server;
+other servers accept only the options aria2 can change while running. Removing a server hides its history.

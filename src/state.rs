@@ -20,9 +20,21 @@ pub type App = Arc<Inner>;
 impl Inner {
     pub fn cfg(&self) -> Arc<Settings> { self.settings.borrow().clone() }
 
-    pub async fn rpc(&self, method: &str, params: Vec<Value>) -> Result<Value> {
+    pub async fn rpc(&self, server: &str, method: &str, params: Vec<Value>) -> Result<Value> {
         let s = self.cfg();
-        self.aria2.call(&s.rpc_url, &s.rpc_secret, method, params).await
+        let (url, secret) = s.connection(server).ok_or_else(|| anyhow::anyhow!("that aria2 server was removed"))?;
+        self.aria2.call(url, secret, method, params).await
+    }
+
+    /// Push an extra server's stored options; the primary one goes through the daemon.
+    pub async fn apply_server_options(self: &Arc<Self>, server: &str) -> Result<Vec<String>> {
+        if server == crate::settings::DEFAULT { return self.apply_aria2_options().await; }
+        let s = self.cfg();
+        let Some(options) = s.options_of(server) else { return Ok(vec![]) };
+        let (live, skipped): (std::collections::BTreeMap<_, _>, std::collections::BTreeMap<_, _>) =
+            options.iter().partition(|(k, _)| crate::daemon::find(k).is_some_and(|o| o.live));
+        if !live.is_empty() { self.rpc(server, "changeGlobalOption", vec![json!(live)]).await?; }
+        Ok(skipped.keys().map(|k| k.to_string()).collect())
     }
 
     pub async fn apply_aria2_options(self: &Arc<Self>) -> Result<Vec<String>> {
@@ -55,8 +67,10 @@ pub async fn watch_settings(app: App) {
                     match s.validate() {
                         Ok(()) => {
                             app.settings.send_replace(Arc::new(s));
-                            if let Err(e) = app.apply_aria2_options().await {
-                                tracing::warn!("applying aria2 options: {e:#}");
+                            for (server, name) in app.cfg().server_list() {
+                                if let Err(e) = app.apply_server_options(&server).await {
+                                    tracing::warn!("applying options to {name}: {e:#}");
+                                }
                             }
                             let _ = app.events.send(json!({ "type": "settings" }));
                         }

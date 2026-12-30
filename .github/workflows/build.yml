@@ -74,6 +74,11 @@ jobs:
           python3 tests/e2e_cli.py target/debug/ariadeck target/debug/ariadeck-cli
         env:
           DATABASE_URL: postgres://postgres:ci@127.0.0.1:5432/cli
+      - run: |
+          PGPASSWORD=ci createdb -h 127.0.0.1 -U postgres multi
+          python3 tests/e2e_multi.py target/debug/ariadeck target/debug/ariadeck-cli
+        env:
+          DATABASE_URL: postgres://postgres:ci@127.0.0.1:5432/multi
 
   build:
     needs: test
